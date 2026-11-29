@@ -19,7 +19,7 @@ const queryClient = useQueryClient()
 const treeKey = ['system', 'menus'] as const
 const treeQuery = useQuery({
   queryKey: treeKey,
-  queryFn: deniedGuardedQueryFn(queryClient, treeKey, getMenuTreeApi),
+  queryFn: deniedGuardedQueryFn(queryClient, treeKey, () => getMenuTreeApi({ _silentError: true })),
   retry: readDeniedStopsRetry(),
 })
 const menuRead = useQueryReadState(treeQuery, queryClient, treeKey)

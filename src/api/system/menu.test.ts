@@ -17,4 +17,12 @@ describe('角色覆盖前的菜单树读取边界', () => {
     await expect(getMenuTreeApi()).resolves.toEqual([])
     await expect(getMenuTreeApi()).resolves.toEqual([{ ...menu, children: [{ ...menu, id: '12', parent_id: menu.id }] }])
   })
+
+  it('菜单树三调用点显式 _silentError 透传请求 config，默认用法保持单参', async () => {
+    vi.mocked(request.get).mockResolvedValue([] as never)
+    await getMenuTreeApi({ _silentError: true })
+    expect(request.get).toHaveBeenCalledExactlyOnceWith('/api/v1/menus', { _silentError: true })
+    await getMenuTreeApi()
+    expect(request.get).toHaveBeenLastCalledWith('/api/v1/menus', undefined)
+  })
 })

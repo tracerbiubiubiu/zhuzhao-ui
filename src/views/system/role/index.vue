@@ -180,7 +180,7 @@ async function submitEdit() {
 const menuTreeRef = ref<MenuTreeInstance>()
 const menuTreeQuery = useQuery({
   queryKey: ['system', 'menus'],
-  queryFn: deniedGuardedQueryFn(queryClient, ['system', 'menus'], getMenuTreeApi),
+  queryFn: deniedGuardedQueryFn(queryClient, ['system', 'menus'], () => getMenuTreeApi({ _silentError: true })),
   retry: readDeniedStopsRetry(),
 })
 
@@ -188,7 +188,7 @@ const menuEditor = createMenuEditor({
   loadIds: (id) => getRoleMenuIdsApi(id),
   loadTree: () => queryClient.fetchQuery({
     queryKey: ['system', 'menus'],
-    queryFn: deniedGuardedQueryFn(queryClient, ['system', 'menus'], getMenuTreeApi),
+    queryFn: deniedGuardedQueryFn(queryClient, ['system', 'menus'], () => getMenuTreeApi({ _silentError: true })),
     staleTime: 0,
     retry: readDeniedStopsRetry(),
   }),
