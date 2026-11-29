@@ -54,9 +54,19 @@ const userStore = useUserStoreWithOut()
 
 // 列表与详情返回切片：只沿「经过确认的应用内工单列表历史」返回（vue-router 历史里
 // back 与列表页写入的 ticketListReturn 成对且路径前缀为 /tickets），其余一律直接打开
-// 受权列表；已无列表访问权限时回首页（/home 由后端菜单动态下发）
+// 受权列表；不可回列表时回首页（/home 由后端菜单动态下发）。
+// 可回性与 routePermission 守卫同口径：会话无任何 route: 码=降级兼容（守卫放行已注册
+// 列表，不把码族缺失当撤权），有码族按 route:/tickets 码判定；且 /tickets 须经
+// router.resolve 解析为真实已注册列表路由（非 catch-all/空 matched）。
+function canReturnTicketList(): boolean {
+  const hasRouteCodeFamily = userStore.permissions.some(
+    (code) => typeof code === 'string' && code.startsWith('route:'))
+  if (hasRouteCodeFamily && !userStore.hasRoute('/tickets')) return false
+  const resolved = router.resolve('/tickets')
+  return resolved.matched.length > 0 && resolved.name !== 'NotFound'
+}
 function returnFromDetail() {
-  if (!userStore.hasRoute('/tickets')) {
+  if (!canReturnTicketList()) {
     void router.push('/home')
     return
   }

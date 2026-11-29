@@ -11,7 +11,12 @@ vi.mock('@vea/request', () => ({ default: {} }))
 
 preparePage(source)
 
-function setupDetail(extra = {}, navigation: { listAllowed?: boolean; history?: Record<string, string> } = {}) {
+function setupDetail(extra = {}, navigation: {
+  listAllowed?: boolean
+  permissions?: string[]
+  resolveTo?: { matched: unknown[]; name?: string }
+  history?: Record<string, string>
+} = {}) {
   const row = { id: '42', type_code: 'synthetic', status: 'in_progress', ...extra }
   const detail = ref({ row, definition: normalizeTicketDefinition(row) })
   const dictionaries = { getDictItemsByCodeApi: vi.fn() }
@@ -19,7 +24,12 @@ function setupDetail(extra = {}, navigation: { listAllowed?: boolean; history?: 
   const writes = { updateTicketApi: vi.fn(), closeTicketApi: vi.fn(), assignTicketApi: vi.fn(), addTicketTagsApi: vi.fn(), addTicketCCApi: vi.fn() }
   const relationActive = vi.fn()
   const refresh = vi.fn()
-  const router = { back: vi.fn(), push: vi.fn(), options: { history: { state: navigation.history ?? {} } } }
+  const router = {
+    back: vi.fn(),
+    push: vi.fn(),
+    resolve: (path: string) => navigation.resolveTo ?? { matched: [{}], name: 'ticket_list_page', path },
+    options: { history: { state: navigation.history ?? {} } },
+  }
   const { page, lifecycle } = setupPage(source, {
     '@/api/ticket': { STATUS_LABEL: {}, ...writes },
     '@/api/ticket/instanceActions': { getInstanceActionsApi: vi.fn(), normalizeTicketDefinition, transitionInstanceApi: transition },
@@ -29,7 +39,7 @@ function setupDetail(extra = {}, navigation: { listAllowed?: boolean; history?: 
     '@/common/auth/tokenStorage': { getSessionGeneration: () => 1 },
     'element-plus': { ElMessage: { success: vi.fn() } },
     'vue-router': { useRouter: () => router },
-    '@/store/modules/user': { useUserStoreWithOut: () => ({ hasPermission: () => false, hasRoute: (path: string) => path === '/tickets' && navigation.listAllowed }) },
+    '@/store/modules/user': { useUserStoreWithOut: () => ({ hasPermission: () => false, permissions: navigation.permissions ?? ['route:/tickets'], hasRoute: (path: string) => path === '/tickets' && navigation.listAllowed }) },
     '@/components/UserNameText/index.vue': {}, '@/components/UserPicker/index.vue': {}, '@/components/TicketAttachments.vue': {},
     './TransitionActionDialog.vue': {},
     '@/views/risk/items/RemediationDialog.vue': {},
@@ -138,6 +148,28 @@ it.each([
 
 it('已无工单列表访问权限时，返回首页', () => {
   const { page, router } = setupDetail({}, { history: { back: '/tickets', ticketListReturn: '/tickets' } })
+  page.returnFromDetail()
+  expect(router.back).not.toHaveBeenCalled()
+  expect(router.push).toHaveBeenCalledExactlyOnceWith('/home')
+})
+
+it('无 route: 码族的降级会话：已注册列表按守卫兼容口径可返回，不误判撤权', () => {
+  const { page, router } = setupDetail({}, {
+    permissions: [],
+    listAllowed: false,
+    history: { back: '/tickets', ticketListReturn: '/tickets' },
+  })
+  page.returnFromDetail()
+  expect(router.back).toHaveBeenCalledOnce()
+  expect(router.push).not.toHaveBeenCalled()
+})
+
+it('降级会话但 /tickets 未解析为有效已注册列表（catch-all）时，仍回首页', () => {
+  const { page, router } = setupDetail({}, {
+    permissions: [],
+    resolveTo: { matched: [{ name: 'NotFound' }], name: 'NotFound' },
+    history: { back: '/tickets', ticketListReturn: '/tickets' },
+  })
   page.returnFromDetail()
   expect(router.back).not.toHaveBeenCalled()
   expect(router.push).toHaveBeenCalledExactlyOnceWith('/home')
