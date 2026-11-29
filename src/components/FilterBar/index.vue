@@ -8,12 +8,13 @@
  * 折叠经 JS 直控子元素 display + MutationObserver 重应用（槽内容异步重建
  * 会丢内联样式；nth-child+calc 非标准且 lightningcss 拒绝编译——build 实证）。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { ElButton } from 'element-plus'
 
 const props = withDefaults(defineProps<{ /** 收起态可见控件数 */ visible?: number }>(), { visible: 4 })
 
 const expanded = ref(false)
+const filterBarId = useId()
 const barRef = ref<HTMLElement>()
 
 /** 受控控件（直接子元素，去 data-ignore 动作钮与本组件切换钮） */
@@ -56,12 +57,13 @@ const collapsible = computed(() => itemCount.value > props.visible)
 </script>
 
 <template>
-  <div ref="barRef" class="flex flex-wrap items-center gap-4 filter-bar">
+  <div :id="filterBarId" ref="barRef" class="flex flex-wrap items-center gap-4 filter-bar">
     <slot />
     <el-button
       v-if="collapsible"
       link type="primary" size="small" class="filter-collapse-toggle"
       :class="expanded ? '' : 'ml-auto'"
+      :aria-expanded="expanded" :aria-controls="filterBarId"
       @click="expanded = !expanded"
     >{{ expanded ? '收起' : '展开' }}</el-button>
   </div>

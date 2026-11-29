@@ -6,13 +6,17 @@
  * - 分页参数直通后端 page/page_size（useCrud 引擎——竞态/翻页/重置语义有单测钉）
  * - 列定义走 columns；自定义单元格用具名 slot（名 = column.slot ?? column.prop，拿 { row }）
  * - 搜索区/工具栏走 slot，搜索提交由页面调 tableRef.refresh({ resetPage: true })
- * - 请求失败：全局 toast（请求层 errorToast）+ 表格空态；本组件不重复提示
+ * - 请求失败：全局 toast（请求层 errorToast）+ 表格空态；本组件不重复提示。
+ *   传 readScope 后改为页内持续态：按「筛选+页码」保留同范围上次成功结果，
+ *   区分读取失败/读取中/确实为空，不把错误冒充空态（错误行内提示+重试）
  */
-import { onDeactivated, onMounted, onUnmounted, ref } from 'vue'
-import { ElTable, ElTableColumn, ElPagination } from 'element-plus'
+import { computed, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { ElAlert, ElButton, ElTable, ElTableColumn, ElPagination } from 'element-plus'
 import { useCrud, useTableFit } from '@vea/hooks'
+import { apiReadError } from '@/utils/apiError'
+import { formatDateTime } from '@/utils/datetime'
 import Tools from './Tools.vue'
-import type { ProTableColumn, ProTableFetcher } from './types'
+import type { ProTableColumn, ProTableFetcher, ProTableResult } from './types'
 
 // 动态具名列 slot（名=column.slot??prop）：行类型由消费页面自行收窄（封装不做行泛型，
 // slot 侧给 any——页面函数签名 UserRow 反而成为唯一事实源）
@@ -31,22 +35,64 @@ const props = withDefaults(
     immediate?: boolean
     /** 视口填充模式：页面不动、表格内部滚动（表头钉住），分页钉底——配合页面 .fill-page/.fill-card */
     fill?: boolean
+    /** 提供当前筛选标识后，按筛选与页码展示读取失败及同范围上次成功结果。 */
+    readScope?: string
   }>(),
   { rowKey: 'id', initialPageSize: 20, immediate: true, fill: false },
 )
 
-const { state, actions } = useCrud<{ [key: string]: any }>({
+type TableRow = Record<string, unknown>
+const lastRead = ref<{ key: string; scope: string; at: string; result: ProTableResult<TableRow> }>()
+const contextKey = (scope: string, page: number, size: number) => JSON.stringify([scope, page, size])
+const { state, actions } = useCrud<TableRow>({
   immediate: props.immediate,
   initialPageSize: props.initialPageSize,
   service: {
-    list: (params) => props.fetcher(params as never) as never,
+    async list(params, { signal }) {
+      const scope = props.readScope
+      if (scope === undefined) return props.fetcher(params) as Promise<ProTableResult<TableRow>>
+      const key = contextKey(scope, params.page, params.page_size)
+      try {
+        const result = await props.fetcher(params) as ProTableResult<TableRow>
+        // 晚到/已换范围的旧查询不落库——只在范围未变时呈现其结果
+        if (!signal.aborted && scope === props.readScope) {
+          lastRead.value = { key, scope, at: new Date().toISOString(), result }
+        }
+        return result
+      } catch (error) {
+        const transport = error as { response?: { status?: number }; __sessionTransient?: boolean }
+        const status = transport?.response?.status
+        // 403（或非瞬态 401）说明当前范围已不可读：不保留任何旧行冒充现状
+        if (!signal.aborted && lastRead.value?.scope === scope
+          && (status === 403 || (status === 401 && !transport.__sessionTransient))) lastRead.value = undefined
+        throw error
+      }
+    },
   },
+})
+watch(() => props.readScope, () => {
+  actions.cancel('list')
+  state.listError.value = null
+  lastRead.value = undefined
+}, { flush: 'sync' })
+
+const currentRead = computed(() => lastRead.value?.key === contextKey(props.readScope ?? '', state.page.value, state.pageSize.value)
+  ? lastRead.value
+  : undefined)
+const visibleItems = computed(() => props.readScope === undefined ? state.items.value : currentRead.value?.result.list ?? [])
+const visibleTotal = computed(() => props.readScope === undefined ? state.total.value
+  : lastRead.value?.scope === props.readScope ? lastRead.value.result.total : undefined)
+const readError = computed(() => props.readScope !== undefined && state.listError.value ? apiReadError(state.listError.value) : '')
+const emptyText = computed(() => {
+  if (readError.value) return '读取失败'
+  if (props.readScope === undefined || currentRead.value) return undefined
+  return state.listLoading.value ? '正在读取…' : '尚未读取'
 })
 
 // EP 2.14 缺陷兜底：容器尺寸变化（侧栏收起/窗口面板调整/数据晚到）列宽不自动重排——
 // ResizeObserver+resize 触发 doLayout（docs/design/frontend-ui.md “踩过的坑”的表格列宽项）
 const tableEl = ref<{ doLayout: () => void; setScrollTop?: (top: number) => void; $el?: HTMLElement }>()
-useTableFit(tableEl, () => state.items.value)
+useTableFit(tableEl, () => visibleItems.value)
 
 // ─── 数据面三件（docs/design/frontend-ui.md「数据密度与聚焦模式」节）——分页行左侧内置，页面零接线 ───
 
@@ -129,11 +175,18 @@ defineExpose({
         @toggle-density="toggleDensity" @toggle-focus="toggleFocus"
       />
     </div>
+    <!-- 读取失败的持续态：可重试；换筛选/翻页期间的等待与错误不冒充空态（empty-text 兜底） -->
+    <el-alert v-if="readError" class="mb-2" :type="currentRead ? 'warning' : 'error'"
+      :title="currentRead ? `刷新失败：${readError}。上次更新 ${formatDateTime(currentRead.at)}` : readError"
+      :closable="false">
+      <el-button size="small" @click="actions.refresh().catch(() => undefined)">重试读取</el-button>
+    </el-alert>
     <div class="pro-table__table" :class="{ 'pro-table__table--fill': fill }">
       <el-table
         ref="tableEl"
         v-loading="state.listLoading.value"
-        :data="state.items.value"
+        :data="visibleItems"
+        :empty-text="emptyText"
         :row-key="rowKey"
         :height="fill ? '100%' : undefined"
         :size="density"
@@ -159,9 +212,9 @@ defineExpose({
       </el-table-column>
       </el-table>
     </div>
-    <div class="mt-4 flex items-center justify-end">
+    <div v-if="visibleTotal !== undefined" class="mt-4 flex items-center justify-end">
       <el-pagination
-        :total="state.total.value"
+        :total="visibleTotal"
         :current-page="state.page.value"
         :page-size="state.pageSize.value"
         :page-sizes="[10, 20, 50, 100]"

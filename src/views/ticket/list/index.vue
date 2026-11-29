@@ -1,24 +1,26 @@
 <script setup lang="ts">
 /**
- * 工单列表（P4-W4；2026-10-08 筛选与导航批）
+ * 工单列表（P4-W4；2026-10-08 筛选与导航批；第18项已应用筛选切片）
  *
  * - 搜索严格按端点（无假搜索项）：type_code/status/priority/assignee=me/created_by=me/
  *   keyword/created_from~to——priority 存量即支持，keyword/时间/created_by 为 2026-10-08
  *   后端同补参数（keyword=标题 ILIKE 子串，纯数字 OR 工单 ID；时间=YYYY-MM-DD UTC 切日）
- * - 详情入口=标题链接（ticket:read 权限判定，无权限降级纯文本）——操作列删除
- *   （原操作列仅「详情」一按钮，标题即业界标准详情靶点）
+ * - 筛选草稿/已应用两态：编辑输入只落 search 草稿，「应用筛选」/回车才写入 appliedFilters
+ *   并重查——分页、导出、统计与列表读数（ProTable readScope）共用同一份已应用条件
+ * - 详情入口=标题链接（ticket:read 权限判定，无权限降级纯文本），点击记下筛选/页码/滚动
+ *   焦点，从详情沿应用内列表历史返回时恢复；readScope 隔离换条件后的失败/等待与旧数据
  * - 详情路由 → 静态路由 /tickets/:id（§3.2④；发起页/详情页均菜单外静态路由）
  * - 新建入口（ticket:create）→ /tickets/new（发起表单页=form-create 渲染器）
  */
 import { formatDateTime } from '@/utils/datetime'
-import { computed, onActivated, onDeactivated, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, reactive, ref, watch } from 'vue'
 import {
-  ElAlert, ElButton, ElCard, ElCheckbox, ElDrawer, ElDatePicker, ElInput, ElLink,
+  ElAlert, ElButton, ElCard, ElCheckbox, ElDrawer, ElDatePicker, ElInput,
   ElOption, ElSelect, ElTag, ElRadioButton, ElRadioGroup} from 'element-plus'
 import { ElMessage } from 'element-plus'
-import { useRoute, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
-import { useAutoFilterRun, useDatePresetRange} from '@vea/hooks'
+import { useDatePresetRange} from '@vea/hooks'
 import FilterBar from '@/components/FilterBar/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import UserNameText from '@/components/UserNameText/index.vue'
@@ -26,6 +28,8 @@ import type { ProTableColumn } from '@/components/ProTable/types'
 import { getTicketStatsApi, type TicketStatsGroup, exportTicketsApi, listTicketTypesApi, listTicketsApi, STATUS_LABEL, TICKET_STATUSES } from '@/api/ticket'
 import { apiReadError } from '@/utils/apiError'
 import { usePermission } from '@/common/auth'
+import { getSessionGeneration } from '@/common/auth/tokenStorage'
+import { useUserStore } from '@/store/modules/user'
 
 // keep-alive 契约：name=动态路由名（菜单 code ticket_list，组件路径 ticket/list/index）
 defineOptions({ name: 'ticket_list' })
@@ -33,7 +37,33 @@ defineOptions({ name: 'ticket_list' })
 const router = useRouter()
 const route = useRoute()
 const { hasPerm } = usePermission()
+const userStore = useUserStore()
 const tableRef = ref<InstanceType<typeof ProTable>>()
+const canReadDetails = computed(() => hasPerm('ticket:read'))
+
+// 详情返回恢复（列表与详情返回切片）：点击标题时记下来源条件、滚动与焦点靶点；
+// keep-alive 激活且路由历史确为「列表 → 本详情」才恢复，其余（深链/换页签）按新读取走
+let listSession = getSessionGeneration()
+let detailOrigin: { id: string; path: string; scrollTop: number } | undefined
+
+function tableScrollContainer() {
+  return (tableRef.value?.$el as HTMLElement | undefined)
+    ?.querySelector<HTMLElement>('.el-table__body-wrapper .el-scrollbar__wrap')
+}
+
+function rememberDetailSource(event: MouseEvent, id: string) {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.button !== 0) return
+  detailOrigin = { id, path: route.fullPath, scrollTop: tableScrollContainer()?.scrollTop ?? 0 }
+}
+
+async function restoreDetailSource(id: string, scrollTop: number) {
+  await nextTick()
+  const scrollContainer = tableScrollContainer()
+  if (scrollContainer) scrollContainer.scrollTop = scrollTop
+  const links = (tableRef.value?.$el as HTMLElement | undefined)
+    ?.querySelectorAll<HTMLAnchorElement>('[data-ticket-title-id]')
+  Array.from(links ?? []).find(link => link.dataset.ticketTitleId === id)?.focus({ preventScroll: true })
+}
 
 const typesQuery = useQuery({ queryKey: ['ticket', 'types'], queryFn: listTicketTypesApi })
 
@@ -50,11 +80,11 @@ const search = reactive({
 
 // URL 参数预填（首页统计卡/外部入口跳转——FE4 配套基础设施）：白名单键，非法值忽略。
 // 状态三种模式互斥，首页/角标各自兑现其服务端统计口径。
-function applyRouteFilters() {
+function applyRouteFilters(): boolean {
   const q = route.query
   // 普通无 query 页签仍保留用户筛选；显式深链每次激活都重新兑现其筛选口径。
   // AppView 按 fullPath 缓存，手动改筛选后再次点同一首页卡会复用该实例。
-  if (!['status', 'statuses', 'exclude_statuses', 'assignee', 'created_by', 'keyword', 'type_code', 'tag'].some((key) => key in q)) return
+  if (!['status', 'statuses', 'exclude_statuses', 'assignee', 'created_by', 'keyword', 'type_code', 'tag'].some((key) => key in q)) return false
   Object.assign(search, {
     status: typeof q.exclude_statuses === 'string' ? '' : (typeof q.statuses === 'string' ? q.statuses : (typeof q.status === 'string' ? q.status : '')),
     excludeStatuses: typeof q.exclude_statuses === 'string' ? q.exclude_statuses : '',
@@ -65,6 +95,7 @@ function applyRouteFilters() {
     tag: typeof q.tag === 'string' ? q.tag : '',
     priority: '',
   })
+  return true
 }
 applyRouteFilters()
 
@@ -72,8 +103,21 @@ applyRouteFilters()
 const { preset: datePreset, range: dateRange, apply: applyDatePreset, reset: presetReset } = useDatePresetRange()
 onActivated(() => {
   if (route.path !== '/tickets') return
-  applyRouteFilters()
-  if (['status', 'statuses', 'exclude_statuses', 'assignee', 'created_by', 'keyword', 'type_code', 'tag'].some((key) => key in route.query)) presetReset()
+  // 会话换代（重登/换账号）后不恢复上一会话的详情来源
+  if (listSession !== getSessionGeneration()) {
+    listSession = getSessionGeneration()
+    detailOrigin = undefined
+  }
+  const origin = detailOrigin
+  detailOrigin = undefined
+  if (origin && origin.path === route.fullPath && router.options?.history.state.forward === `/tickets/${origin.id}`) {
+    void restoreDetailSource(origin.id, origin.scrollTop)
+    return
+  }
+  if (applyRouteFilters()) {
+    presetReset()
+    applyFilters()
+  }
 })
 
 // 首页两状态与角标非终态均走后端过滤；选择普通单状态或清空时退出集合模式。
@@ -106,11 +150,33 @@ function readFilters() {
   }
 }
 const appliedFilters = ref(readFilters())
+// 读取作用域=会话+权限+已应用条件：换任一维度即换范围，ProTable 据此隔离失败/等待/旧数据
+const permissionScope = computed(() => JSON.stringify([userStore.profile?.id, userStore.permissions]))
+const readScope = computed(() => JSON.stringify([getSessionGeneration(), permissionScope.value, appliedFilters.value]))
+watch(permissionScope, () => {
+  detailOrigin = undefined
+  statsVisible.value = false
+  void nextTick(() => tableRef.value?.refresh({ resetPage: true }))
+}, { flush: 'sync' })
 function applyFilters() {
   appliedFilters.value = readFilters()
-  tableRef.value?.refresh({ resetPage: true })
+  void nextTick(() => tableRef.value?.refresh({ resetPage: true }))
 }
-useAutoFilterRun(() => ({ ...search, range: dateRange.value }), applyFilters)
+const appliedSummary = computed(() => {
+  const filter = appliedFilters.value
+  return [
+    filter.keyword && `标题或编号：${filter.keyword}`,
+    filter.type_code && `类型：${typeLabel(filter.type_code)}`,
+    filter.status && `状态：${STATUS_LABEL[filter.status] ?? filter.status}`,
+    filter.statuses && `状态：${filter.statuses.split(',').map(status => STATUS_LABEL[status] ?? status).join(' / ')}`,
+    filter.exclude_statuses && `排除：${filter.exclude_statuses.split(',').map(status => STATUS_LABEL[status] ?? status).join(' / ')}`,
+    filter.priority && `优先级：${PRIORITY_LABELS[filter.priority]}`,
+    filter.assignee && '只看我处理的',
+    filter.created_by && '我发起的',
+    filter.tag && `标签：${filter.tag}`,
+    filter.created_from && `创建日期：${filter.created_from} 至 ${filter.created_to}`,
+  ].filter(Boolean).join(' · ')
+})
 
 const statsVisible = ref(false)
 const statsGroup = ref<TicketStatsGroup>('status')
@@ -158,7 +224,8 @@ function onReset() {
 }
 
 function fetcher(params: { page: number; page_size: number }) {
-  return listTicketsApi({ ...appliedFilters.value, ...params })
+  // 错误提示交由 ProTable 的行内持续态呈现，避免全局 toast 抢戏（readScope 机制配套）
+  return listTicketsApi({ ...appliedFilters.value, ...params }, { _silentError: true })
 }
 
 const PRIORITY_TYPES = ['info', 'danger', 'warning', 'info', 'success'] as const
@@ -197,14 +264,14 @@ function typeLabel(code: string): string {
 <template>
   <div class="fill-page p-4">
     <el-card shadow="never">
-      <ProTable ref="tableRef" :columns="columns" :fetcher="fetcher" fill>
+      <ProTable ref="tableRef" :columns="columns" :fetcher="fetcher" :read-scope="readScope" fill>
         <template #search>
         <FilterBar :visible="5">
 
             <div>
               <el-input
                 v-model="search.keyword" placeholder="标题 / 工单号" clearable maxlength="50"
-                class="!w-[160px]"
+                class="!w-[160px]" @keyup.enter="applyFilters"
               />
             </div>
             <div>
@@ -248,12 +315,14 @@ function typeLabel(code: string): string {
               <el-checkbox v-model="search.mineCreated">我发起的</el-checkbox>
             </div>
             <div class="ml-auto !mr-0" data-ignore>
+              <el-button @click="applyFilters">应用筛选</el-button>
               <el-button @click="onReset">重置</el-button>
               <el-button v-if="canReadStats" @click="statsVisible = true">工单统计</el-button>
               <el-button :loading="exporting" data-testid="btn-export" @click="onExport">导出</el-button>
             </div>
-          
+
         </FilterBar>
+        <p v-if="appliedSummary" class="ticket-filter-summary" role="status">已应用：{{ appliedSummary }}</p>
       </template>
 
         <template #toolbar>
@@ -264,12 +333,15 @@ function typeLabel(code: string): string {
           <div />
         </template>
 
-        <!-- 标题=详情入口（业界标准靶点）；无 ticket:read 权限降级纯文本 -->
+        <!-- 标题=详情入口（业界标准靶点）；无 ticket:read 权限降级纯文本。
+             RouterLink 携带 ticketListReturn 供详情沿列表历史返回；左键无修饰键才记来源
+             （修饰键/中键=浏览器原生意图，不劫持） -->
         <template #title="{ row }">
-          <el-link
-            v-if="hasPerm('ticket:read')" type="primary" :underline="false"
-            @click="router.push(`/tickets/${row.id}`)"
-          >{{ row.title }}</el-link>
+          <RouterLink v-if="canReadDetails"
+            class="ticket-title-link" :data-ticket-title-id="row.id"
+            :to="{ path: `/tickets/${row.id}`, state: { ticketListReturn: route.fullPath } }"
+            @click="rememberDetailSource($event, row.id)"
+          >{{ row.title }}</RouterLink>
           <span v-else>{{ row.title }}</span>
         </template>
 
@@ -329,6 +401,14 @@ function typeLabel(code: string): string {
 </template>
 
 <style scoped>
+.ticket-filter-summary {
+  margin: 8px 0 0;
+  overflow-wrap: anywhere;
+}
+.ticket-title-link {
+  color: var(--el-color-primary);
+  text-decoration: underline;
+}
 .stats-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .stats-table th, .stats-table td { padding: 8px; text-align: right; border-bottom: 1px solid var(--el-border-color-lighter); }
 .stats-table th:first-child { text-align: left; }

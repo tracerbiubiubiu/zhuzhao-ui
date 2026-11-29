@@ -11,7 +11,7 @@ vi.mock('@vea/request', () => ({ default: {} }))
 
 preparePage(source)
 
-function setupDetail(extra = {}) {
+function setupDetail(extra = {}, navigation: { listAllowed?: boolean; history?: Record<string, string> } = {}) {
   const row = { id: '42', type_code: 'synthetic', status: 'in_progress', ...extra }
   const detail = ref({ row, definition: normalizeTicketDefinition(row) })
   const dictionaries = { getDictItemsByCodeApi: vi.fn() }
@@ -19,6 +19,7 @@ function setupDetail(extra = {}) {
   const writes = { updateTicketApi: vi.fn(), closeTicketApi: vi.fn(), assignTicketApi: vi.fn(), addTicketTagsApi: vi.fn(), addTicketCCApi: vi.fn() }
   const relationActive = vi.fn()
   const refresh = vi.fn()
+  const router = { back: vi.fn(), push: vi.fn(), options: { history: { state: navigation.history ?? {} } } }
   const { page, lifecycle } = setupPage(source, {
     '@/api/ticket': { STATUS_LABEL: {}, ...writes },
     '@/api/ticket/instanceActions': { getInstanceActionsApi: vi.fn(), normalizeTicketDefinition, transitionInstanceApi: transition },
@@ -27,8 +28,8 @@ function setupDetail(extra = {}) {
     '@/api/system/dict': dictionaries,
     '@/common/auth/tokenStorage': { getSessionGeneration: () => 1 },
     'element-plus': { ElMessage: { success: vi.fn() } },
-    'vue-router': { useRouter: () => ({}) },
-    '@/store/modules/user': { useUserStoreWithOut: () => ({ hasPermission: () => false }) },
+    'vue-router': { useRouter: () => router },
+    '@/store/modules/user': { useUserStoreWithOut: () => ({ hasPermission: () => false, hasRoute: (path: string) => path === '/tickets' && navigation.listAllowed }) },
     '@/components/UserNameText/index.vue': {}, '@/components/UserPicker/index.vue': {}, '@/components/TicketAttachments.vue': {},
     './TransitionActionDialog.vue': {},
     '@/views/risk/items/RemediationDialog.vue': {},
@@ -50,7 +51,7 @@ function setupDetail(extra = {}) {
       useQueryClient: () => ({ invalidateQueries: refresh }),
     },
   }, { ticketId: '42' })
-  return { page, lifecycle, dictionaries, transition, writes, relationActive, refresh }
+  return { page, lifecycle, dictionaries, transition, writes, relationActive, refresh, router }
 }
 
 it('详情字典失败不缓存为空，重试保留含停用项回显语义', async () => {
@@ -114,4 +115,30 @@ it('按当前绑定动作提交一次证据，离开缓存页后仍能用原操�
     custom_data_patch: { proof: ['file-key'] },
   })
   expect(writes.updateTicketApi).not.toHaveBeenCalled()
+})
+
+it.each(['/tickets?assignee=me&status=in_progress', '/tickets#anchor'])('详情只沿经过确认的应用内工单列表历史返回（%s）', origin => {
+  const { page, router } = setupDetail({}, { listAllowed: true, history: { back: origin, ticketListReturn: origin } })
+  page.returnFromDetail()
+  expect(router.back).toHaveBeenCalledOnce()
+  expect(router.push).not.toHaveBeenCalled()
+})
+
+it.each([
+  undefined,
+  { back: '/messages', ticketListReturn: '/tickets?assignee=me' },
+  { back: '//example.invalid/tickets', ticketListReturn: '//example.invalid/tickets' },
+  { back: '/tickets/other', ticketListReturn: '/tickets/other' },
+])('缺少匹配的工单列表历史时直接打开受权工单列表（%j）', history => {
+  const { page, router } = setupDetail({}, { listAllowed: true, history })
+  page.returnFromDetail()
+  expect(router.back).not.toHaveBeenCalled()
+  expect(router.push).toHaveBeenCalledExactlyOnceWith('/tickets')
+})
+
+it('已无工单列表访问权限时，返回首页', () => {
+  const { page, router } = setupDetail({}, { history: { back: '/tickets', ticketListReturn: '/tickets' } })
+  page.returnFromDetail()
+  expect(router.back).not.toHaveBeenCalled()
+  expect(router.push).toHaveBeenCalledExactlyOnceWith('/home')
 })

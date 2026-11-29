@@ -52,6 +52,23 @@ const router = useRouter()
 const queryClient = useQueryClient()
 const userStore = useUserStoreWithOut()
 
+// 列表与详情返回切片：只沿「经过确认的应用内工单列表历史」返回（vue-router 历史里
+// back 与列表页写入的 ticketListReturn 成对且路径前缀为 /tickets），其余一律直接打开
+// 受权列表；已无列表访问权限时回首页（/home 由后端菜单动态下发）
+function returnFromDetail() {
+  if (!userStore.hasRoute('/tickets')) {
+    void router.push('/home')
+    return
+  }
+  const { back, ticketListReturn } = router.options.history.state
+  if (typeof ticketListReturn === 'string' && ticketListReturn === back
+    && ticketListReturn.split(/[?#]/, 1)[0] === '/tickets') {
+    router.back()
+    return
+  }
+  void router.push('/tickets')
+}
+
 // AppView 按 fullPath 缓存实例。路由参数由 RouterView 传入，缓存页不跟随全局 route 换单。
 const ticketId = toRef(props, 'ticketId')
 const active = ref(true)
@@ -864,6 +881,8 @@ function onRelationInput(event: Event) {
 
 <template>
   <div class="fill-page p-4" v-loading="ticketQuery.isLoading.value">
+    <!-- 读数未达前的可用返回靶点（读权失败/慢网时无头部的返回钮可依） -->
+    <el-button v-if="!ticket" link size="small" class="self-start mb-3" @click="returnFromDetail">返回</el-button>
     <el-alert
       v-if="ticketQuery.isError.value"
       :title="apiReadError(ticketQuery.error.value, '工单详情加载失败，请重试', '当前工单不可用')"
@@ -878,7 +897,7 @@ function onRelationInput(event: Event) {
           <span class="font-semibold">#{{ ticketId }} {{ ticket?.title ?? '…' }}</span>
           <el-tag v-if="ticket" size="small">{{ STATUS_LABEL[ticket.status] ?? ticket.status }}</el-tag>
           <div class="flex-1" />
-          <el-button link size="small" @click="$router.back()">返回</el-button>
+          <el-button link size="small" @click="returnFromDetail">返回</el-button>
         </div>
       </template>
       <el-descriptions :column="3" border>
