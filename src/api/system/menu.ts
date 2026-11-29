@@ -23,9 +23,9 @@ export interface MenuTreeNode {
   children?: MenuTreeNode[]
 }
 
-/** 全量菜单树（GET /menus，管理面——含按钮节点） */
-export async function getMenuTreeApi(): Promise<MenuTreeNode[]> {
-  const data = await request.get('/api/v1/menus')
+/** 全量菜单树（GET /menus，管理面——含按钮节点）；三处调用点均显式 _silentError：失败由菜单页/角色弹窗内联反馈 */
+export async function getMenuTreeApi(options?: { _silentError?: boolean }): Promise<MenuTreeNode[]> {
+  const data = await request.get('/api/v1/menus', options?._silentError ? { _silentError: true } : undefined)
   const seen = new Set<string>()
   function read(value: unknown): MenuTreeNode[] {
     if (!Array.isArray(value)) throw new Error('菜单树读取不完整，请重新读取或联系管理员核查')
