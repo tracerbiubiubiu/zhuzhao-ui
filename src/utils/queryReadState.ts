@@ -1,4 +1,4 @@
-import type { QueryClient, QueryKey } from '@tanstack/vue-query'
+import type { QueryClient, QueryFunctionContext, QueryKey } from '@tanstack/vue-query'
 import { computed, watch, type Ref } from 'vue'
 import { apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
@@ -44,17 +44,24 @@ export function useQueryReadState<T>(query: ListQuery<T>, client: Pick<QueryClie
  * 共享菜单读守卫：包裹查询函数，任一尝试抛出明确 403/终态 401 即清当前键缓存，
  * 先于全局 retry 落定——自动重试接到的 503/续期抖动只能以暂态错误收场，不得回填旧快照。
  * 旧身份迟到回包在请求层已按会话代次改写为 SessionChangedError（非拒绝），不触发清理。
+ * 清理只约束发起本次读取的 Query：接收 TanStack QueryFunctionContext，发起时记下缓存中
+ * 确切 Query 引用并消费其 signal——catch 时原 Query 已非键下该对象（removeQueries/重挂）
+ * 或该次 signal 已取消（cancelQueries/refetch 的 cancelRefetch）即视为已被取代，
+ * 不得清掉后来者的新成功。
  */
 export function deniedGuardedQueryFn<T>(
   client: Pick<QueryClient, 'getQueryCache'>,
   queryKey: QueryKey,
   queryFn: () => Promise<T>,
-): () => Promise<T> {
-  return async () => {
+): (context: QueryFunctionContext) => Promise<T> {
+  return async (context: QueryFunctionContext) => {
+    const initiated = client.getQueryCache().find({ queryKey, exact: true })
     try {
       return await queryFn()
     } catch (error) {
-      if (isReadDenied(error)) {
+      const superseded = !initiated || context.signal.aborted
+        || client.getQueryCache().find({ queryKey, exact: true }) !== initiated
+      if (isReadDenied(error) && !superseded) {
         const cached = client.getQueryCache().find({ queryKey, exact: true })
         if (cached && (cached.state.data !== undefined || cached.state.dataUpdatedAt > 0)) {
           cached.setState({ data: undefined, dataUpdatedAt: 0 })

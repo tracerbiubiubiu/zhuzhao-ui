@@ -202,6 +202,36 @@ describe('菜单读拒绝守卫（助手层：真实 vue-query 语义）', () =>
     await expect(client.fetchQuery(options)).resolves.toEqual(NEW_TREE)
     expect(client.getQueryData([...KEY])).toEqual(NEW_TREE)
   })
+
+  // 同会话同键旧请求不得破坏新成功：发起时记下确切 Query 引用并消费其 signal，
+  // 仅当原 Query 仍为键下该对象、该次 signal 未取消且错误为明确拒绝时才清理。
+  it.each(['cancelQueries', 'removeQueries'] as const)('%s 使旧读取失效后，新成功不被放行的旧 403 清除', async mode => {
+    const client = freshClient()
+    let releaseOld!: (error: unknown) => void
+    const oldGate = new Promise<never>((_, reject) => { releaseOld = reject })
+    const staleOptions = {
+      queryKey: [...KEY],
+      queryFn: deniedGuardedQueryFn(client, [...KEY], () => oldGate),
+      staleTime: 0,
+      retry: readDeniedStopsRetry(),
+    }
+    const stale = client.fetchQuery(staleOptions).catch(error => error)
+    if (mode === 'cancelQueries') await client.cancelQueries({ queryKey: [...KEY], exact: true })
+    else client.removeQueries({ queryKey: [...KEY], exact: true })
+    await client.fetchQuery({
+      queryKey: [...KEY],
+      queryFn: deniedGuardedQueryFn(client, [...KEY], async () => NEW_TREE),
+      staleTime: 0,
+      retry: readDeniedStopsRetry(),
+    })
+    expect(client.getQueryData([...KEY])).toEqual(NEW_TREE)
+    // 放行旧 403——取消/移除后的旧请求不得清掉新接受的成功快照
+    releaseOld(Object.assign(new Error('旧合成拒绝响应'), { response: { status: 403 } }))
+    await stale
+    await settle()
+    expect(client.getQueryData([...KEY])).toEqual(NEW_TREE)
+    client.clear()
+  })
 })
 
 // ─── 页面层：真实 SFC setup（sfcHarness），合成查询对象驱动 ───
