@@ -39,3 +39,33 @@ export function useQueryReadState<T>(query: ListQuery<T>, client: Pick<QueryClie
   })
   return { hasSnapshot, rows, error }
 }
+
+/**
+ * 共享菜单读守卫：包裹查询函数，任一尝试抛出明确 403/终态 401 即清当前键缓存，
+ * 先于全局 retry 落定——自动重试接到的 503/续期抖动只能以暂态错误收场，不得回填旧快照。
+ * 旧身份迟到回包在请求层已按会话代次改写为 SessionChangedError（非拒绝），不触发清理。
+ */
+export function deniedGuardedQueryFn<T>(
+  client: Pick<QueryClient, 'getQueryCache'>,
+  queryKey: QueryKey,
+  queryFn: () => Promise<T>,
+): () => Promise<T> {
+  return async () => {
+    try {
+      return await queryFn()
+    } catch (error) {
+      if (isReadDenied(error)) {
+        const cached = client.getQueryCache().find({ queryKey, exact: true })
+        if (cached && (cached.state.data !== undefined || cached.state.dataUpdatedAt > 0)) {
+          cached.setState({ data: undefined, dataUpdatedAt: 0 })
+        }
+      }
+      throw error
+    }
+  }
+}
+
+/** 菜单读重试口径：明确拒绝不再自动重试，其余沿用全局次数。 */
+export function readDeniedStopsRetry(defaultRetry = 1) {
+  return (failureCount: number, error: unknown): boolean => failureCount < defaultRetry && !isReadDenied(error)
+}

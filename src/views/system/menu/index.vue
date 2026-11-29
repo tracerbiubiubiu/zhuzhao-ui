@@ -9,15 +9,20 @@ import { ElAlert, ElButton, ElCard, ElTag, ElTree } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { getMenuTreeApi } from '@/api/system/menu'
-import { useQueryReadState } from '@/utils/queryReadState'
+import { deniedGuardedQueryFn, readDeniedStopsRetry, useQueryReadState } from '@/utils/queryReadState'
 
 // keep-alive 契约：name=动态路由名（tagsView.cachedViews 存路由名，include 按组件名匹配）
 defineOptions({ name: 'system_menu' })
 
 const router = useRouter()
+const queryClient = useQueryClient()
 const treeKey = ['system', 'menus'] as const
-const treeQuery = useQuery({ queryKey: treeKey, queryFn: getMenuTreeApi })
-const menuRead = useQueryReadState(treeQuery, useQueryClient(), treeKey)
+const treeQuery = useQuery({
+  queryKey: treeKey,
+  queryFn: deniedGuardedQueryFn(queryClient, treeKey, getMenuTreeApi),
+  retry: readDeniedStopsRetry(),
+})
+const menuRead = useQueryReadState(treeQuery, queryClient, treeKey)
 
 function toAssign() {
   // 分配入口=角色页（AssignMenus 勾选树 check-strictly）

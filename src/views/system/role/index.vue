@@ -25,6 +25,7 @@ import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import ProTable from '@/components/ProTable/index.vue'
 import type { ProTableColumn } from '@/components/ProTable/types'
 import { getMenuTreeApi, type MenuTreeNode } from '@/api/system/menu'
+import { deniedGuardedQueryFn, readDeniedStopsRetry } from '@/utils/queryReadState'
 import { dirCascadeKeys } from './menuTreeCascade'
 import { createMenuEditor } from './menuAssignment'
 import {
@@ -175,12 +176,22 @@ async function submitEdit() {
 }
 
 // ─── 分配菜单（check-strictly 勾选树；世代守卫见 ./menuAssignment）───
+// 菜单树读取与菜单页同键同守卫：明确 403/终态 401 即清共享快照，暂态错误不回填（见 queryReadState）。
 const menuTreeRef = ref<MenuTreeInstance>()
-const menuTreeQuery = useQuery({ queryKey: ['system', 'menus'], queryFn: getMenuTreeApi })
+const menuTreeQuery = useQuery({
+  queryKey: ['system', 'menus'],
+  queryFn: deniedGuardedQueryFn(queryClient, ['system', 'menus'], getMenuTreeApi),
+  retry: readDeniedStopsRetry(),
+})
 
 const menuEditor = createMenuEditor({
   loadIds: (id) => getRoleMenuIdsApi(id),
-  loadTree: () => queryClient.fetchQuery({ queryKey: ['system', 'menus'], queryFn: getMenuTreeApi, staleTime: 0 }),
+  loadTree: () => queryClient.fetchQuery({
+    queryKey: ['system', 'menus'],
+    queryFn: deniedGuardedQueryFn(queryClient, ['system', 'menus'], getMenuTreeApi),
+    staleTime: 0,
+    retry: readDeniedStopsRetry(),
+  }),
   async prepareTree(ids, current) {
     await nextTick() // ElDialog懒渲染与树data更新完成后，再落本世代的精确勾选集。
     if (!current()) return
