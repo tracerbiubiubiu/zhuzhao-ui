@@ -26,6 +26,24 @@ export class SessionChangedError extends Error {
   constructor() { super('会话已切换，忽略旧请求'); this.name = 'SessionChangedError' }
 }
 
+// ─── 身份会话代次变更的最小观察接缝（m55）───
+// 仅会话拆除（clearTokens：登出/401 终态/守卫失败共用）触发；同主体续期（setTokens：
+// 刷新/改密轮换）不触发。供挂载型 UI 在代次切换时同步拆除本地状态——不是鉴权依据，
+// 安全边界仍在会话本身与会话内请求守卫（isCurrent/generation 快照）。
+const generationListeners = new Set<() => void>()
+
+export function onSessionGenerationChange(listener: () => void): () => void {
+  generationListeners.add(listener)
+  return () => { generationListeners.delete(listener) }
+}
+
+function bumpSessionGeneration(): void {
+  sessionGeneration++
+  for (const notify of [...generationListeners]) {
+    try { notify() } catch { /* 单点订阅异常不阻断会话拆除 */ }
+  }
+}
+
 /** 生成浏览器级 UUID（v4 简版——device_id 不需密码学强度） */
 function generateUUID(): string {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
@@ -94,11 +112,14 @@ export function getRefreshToken(): string | null {
   return null
 }
 
-/** 清除全部 token（登出/刷新失败） */
+/** 清除全部 token（登出/刷新失败）
+ * 顺序契约（m55 补齐）：先完成缓存与存储清理，再做且仅做一次代际递增并同步通知——
+ * 订阅者读到的是清理完成后的会话态（新代际 + 无旧 token）；存储写失败（隐私模式/
+ * 配额）不阻断内存拆除与通知。 */
 export function clearTokens(): void {
-  sessionGeneration++
   cached = null
   try { localStorage.removeItem(STORAGE_KEY) } catch { /* storage 被禁仍须拆除内存会话 */ }
+  bumpSessionGeneration()
 }
 
 /** 是否已登录 */

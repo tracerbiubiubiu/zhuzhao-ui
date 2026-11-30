@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AxiosError, type AxiosAdapter } from 'axios'
 import request from '@vea/request'
 import { clearTokens, setTokens } from '@/common/auth/tokenStorage'
-import { applyDispatch, getDispatchOperation, planDispatch, type DispatchInput, type DispatchPlanInput } from './dispatch'
+import { applyDispatch, getDispatchOperation, getDispatchStatisticsApi, planDispatch, type DispatchInput, type DispatchPlanInput } from './dispatch'
 
 // 请求封装保持真实；仅隔离浏览器路由依赖，网络在 Axios adapter 边界替换。
 vi.mock('@/store/modules/user', () => ({ useUserStoreWithOut: () => ({ resetState: vi.fn() }) }))
@@ -328,5 +328,72 @@ describe('风险派单 API', () => {
       ['post', '/api/v1/risk-items/dispatch'],
       ['get', '/api/v1/risk-items/dispatch-operations/original-operation'],
     ])
+  })
+})
+
+describe('部门派单统计 API（GET /risk-items/dispatch-statistics）', () => {
+  const validStats = {
+    current: [{ dept_id: '10', dept_name: '合成安全部', open_tickets: 2, open_risks: 3 }],
+    history: [{ owner_user_id: '71', owner_name: '冻结甲', dept_id: '20', dept_name: '合成运维部', dispatches: 2, tickets: 2, risks: 3 }],
+  }
+
+  it('经真实请求封装 GET 并按 Core 固定契约归一行集', async () => {
+    respond(validStats)
+    await expect(getDispatchStatisticsApi()).resolves.toEqual(validStats)
+    const config = adapter.mock.calls[0]![0]
+    expect(config.url).toBe('/api/v1/risk-items/dispatch-statistics')
+    expect(config.method).toBe('get')
+    expect(config.headers.Authorization).toBe('Bearer synthetic-access')
+    expect(config.headers['X-Request-ID']).toMatch(/^req-[0-9a-f]{32}$/)
+    expect(config._silentError).toBe(true)
+  })
+
+  it('AbortSignal 原样传递请求层', async () => {
+    respond({ current: [], history: [] })
+    const controller = new AbortController()
+    await getDispatchStatisticsApi(controller.signal)
+    expect(adapter.mock.calls[0]![0].signal).toBe(controller.signal)
+  })
+
+  it.each([
+    ['两键皆缺', {}],
+    ['缺 current', { history: [] }],
+    ['缺 history', { current: [] }],
+    ['current 为 null', { current: null, history: [] }],
+    ['history 为 null', { current: [], history: null }],
+    ['current 非数组', { current: {}, history: [] }],
+    ['history 非数组', { current: [], history: 'x' }],
+  ])('漂移形状（%s）按可感知异常拒绝，不得伪空表', async (_label, body) => {
+    respond(body)
+    await expect(getDispatchStatisticsApi()).rejects.toThrow('部门统计响应不完整')
+    expect(adapter).toHaveBeenCalledTimes(1) // 只打一次，无重试放大
+  })
+
+  it('两节均为合法空数组时返回可渲染空集', async () => {
+    respond({ current: [], history: [] })
+    await expect(getDispatchStatisticsApi()).resolves.toEqual({ current: [], history: [] })
+  })
+
+  it.each([
+    ['计数为负', { current: [{ dept_id: '1', dept_name: 'A', open_tickets: -1, open_risks: 1 }], history: [] }],
+    ['计数非整数', { current: [{ dept_id: '1', dept_name: 'A', open_tickets: 1.5, open_risks: 1 }], history: [] }],
+    ['dept_id 非十进制字符串', { current: [{ dept_id: '0x1', dept_name: 'A', open_tickets: 1, open_risks: 1 }], history: [] }],
+    ['dept_name 缺失', { current: [{ dept_id: '1', open_tickets: 1, open_risks: 1 }], history: [] }],
+    ['history 行缺 owner_user_id', { current: [], history: [{ owner_name: '甲', dept_id: '1', dept_name: 'A', dispatches: 1, tickets: 1, risks: 1 }] }],
+    ['history 行 risks 缺失', { current: [], history: [{ owner_user_id: '7', owner_name: '甲', dept_id: '1', dept_name: 'A', dispatches: 1, tickets: 1 }] }],
+  ])('行内字段漂移（%s）拒绝', async (_label, body) => {
+    respond(body)
+    await expect(getDispatchStatisticsApi()).rejects.toThrow('部门统计响应不完整')
+  })
+
+  it('0 桶（未归属）合法：dept_id/owner_user_id 为 0 时照常归一', async () => {
+    respond({
+      current: [{ dept_id: '0', dept_name: '', open_tickets: 1, open_risks: 1 }],
+      history: [{ owner_user_id: '72', owner_name: '', dept_id: '0', dept_name: '', dispatches: 1, tickets: 1, risks: 2 }],
+    })
+    await expect(getDispatchStatisticsApi()).resolves.toEqual({
+      current: [{ dept_id: '0', dept_name: '', open_tickets: 1, open_risks: 1 }],
+      history: [{ owner_user_id: '72', owner_name: '', dept_id: '0', dept_name: '', dispatches: 1, tickets: 1, risks: 2 }],
+    })
   })
 })

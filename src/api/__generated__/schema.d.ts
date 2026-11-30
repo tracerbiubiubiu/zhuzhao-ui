@@ -2309,10 +2309,25 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 按当前及派单时主部门读取已授权的派单统计 */
+        /** 按当前及派单时主部门读取已授权的派单统计和明细 */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description 省略时返回汇总；指定时返回分桶明细 */
+                    detail?: "current_tickets" | "current_risks" | "current_overdue_risks" | "history_tickets" | "history_risks";
+                    /** @description 分桶明细必填，部门 ID（十进制字符串，0 为未归属） */
+                    dept_id?: string;
+                    /** @description 历史明细必填，派单时责任人 ID（十进制字符串） */
+                    owner_user_id?: string;
+                    /** @description 历史未归属行的原始部门缺失标记，取自汇总行 */
+                    dept_unrecorded?: boolean;
+                    /** @description 页码 */
+                    page?: number;
+                    /** @description 每页条数 */
+                    page_size?: number;
+                    /** @description 逾期明细必填，使用汇总响应的 as_of */
+                    as_of?: string;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -2328,6 +2343,24 @@ export interface paths {
                         "application/json": components["schemas"]["response.Response"] & {
                             data?: components["schemas"]["github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.DepartmentStatsResult"];
                         };
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["response.Response"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["response.Response"];
                     };
                 };
             };
@@ -7769,38 +7802,47 @@ export interface components {
             status?: string;
         };
         "github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.DepartmentStatsResult": {
+            as_of?: string;
             current?: components["schemas"]["github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.DeptTodoRow"][];
+            detail?: components["schemas"]["github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.DeptStatsDetailPage"];
             history?: components["schemas"]["github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.DeptHistoryRow"][];
         };
         "github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.DeptHistoryRow": {
-            /**
-             * @description owner_org_at_dispatch（0 = 派单时未归属）
-             * @example 0
-             */
+            /** @example 0 */
             dept_id?: string;
             dept_name?: string;
-            /** @description 派单成功组数 */
+            /** @description 区分历史中同样显示为 0 的 NULL 与 0 分桶 */
+            dept_unrecorded?: boolean;
             dispatches?: number;
             /** @description 软删主体为空串（冻结行不消失） */
             owner_name?: string;
             /** @example 0 */
             owner_user_id?: string;
-            /** @description 涉及风险关联数（重提重链不双计） */
             risks?: number;
-            /** @description 涉及工单数（组票 1:1，同票单口径计一次） */
             tickets?: number;
+        };
+        "github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.DeptStatsDetailItem": {
+            /** @example 0 */
+            id?: string;
+            title?: string;
+        };
+        "github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.DeptStatsDetailPage": {
+            list?: components["schemas"]["github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.DeptStatsDetailItem"][];
+            page?: number;
+            page_size?: number;
+            total?: number;
         };
         "github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.DeptTodoRow": {
             /**
-             * @description 责任人现主部门（0 = 未归属：无主部门/主体已软删）
+             * @description 责任人现主部门（0 = 未归属）
              * @example 0
              */
             dept_id?: string;
             dept_name?: string;
-            /** @description 活跃关联风险数（资产/项口径） */
             open_risks?: number;
-            /** @description 在办工单数（同票计一次） */
+            open_risks_without_deadline?: number;
             open_tickets?: number;
+            overdue_open_risks?: number;
         };
         "github_com_tracerbiubiubiu_zhuzhao_internal_service_riskdispatch.GroupOutcome": {
             group_key?: string;

@@ -57,4 +57,51 @@ describe('tokenStorage', () => {
     const mod = await freshTokenStorage()
     expect(mod.getAccessToken()).toBeNull()
   })
+
+  // m55 接缝：身份会话代次变更的可观察信号。仅拆除（clearTokens）触发，
+  // 同主体续期（setTokens）不触发；退订后不再通知。
+  it('clearTokens 同步通知订阅者，setTokens 续期不通知，退订生效', async () => {
+    const mod = await freshTokenStorage()
+    const seen: number[] = []
+    const stop = mod.onSessionGenerationChange(() => seen.push(mod.getSessionGeneration()))
+    mod.setTokens({ access_token: 'AT-1', refresh_token: 'RT-1' })
+    expect(seen).toEqual([])
+    mod.clearTokens()
+    expect(seen).toEqual([mod.getSessionGeneration()])
+    expect(seen[0]).toBeGreaterThan(0)
+    mod.setTokens({ access_token: 'AT-2', refresh_token: 'RT-2' })
+    expect(seen).toHaveLength(1)
+    stop()
+    mod.clearTokens()
+    expect(seen).toHaveLength(1)
+  })
+
+  it('单点订阅者异常不阻断通知与其他订阅者', async () => {
+    const mod = await freshTokenStorage()
+    const seen: number[] = []
+    const stopBroken = mod.onSessionGenerationChange(() => { throw new Error('合成订阅异常') })
+    const stop = mod.onSessionGenerationChange(() => seen.push(mod.getSessionGeneration()))
+    mod.clearTokens()
+    expect(seen).toEqual([mod.getSessionGeneration()])
+    stopBroken()
+    stop()
+  })
+})
+
+// m55 补齐：接缝通知顺序——订阅回调读到的是清理完成后的会话态
+// （新代际 + 无旧 token + 存储已清），不得让订阅者观察到新代际配旧 token。
+it('clearTokens 在缓存与存储清理完成后才同步通知订阅者', async () => {
+  const mod = await freshTokenStorage()
+  mod.setTokens({ access_token: 'AT-live', refresh_token: 'RT-live' })
+  const observed: { generation: number, token: string | null, storageCleared: boolean }[] = []
+  const stop = mod.onSessionGenerationChange(() => {
+    observed.push({
+      generation: mod.getSessionGeneration(),
+      token: mod.getAccessToken(),
+      storageCleared: localStorage.getItem('zhuzhao_tokens') === null,
+    })
+  })
+  mod.clearTokens()
+  stop()
+  expect(observed).toEqual([{ generation: 1, token: null, storageCleared: true }])
 })
