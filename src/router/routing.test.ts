@@ -1,16 +1,29 @@
 /**
- * 路由装配集成测试（内存 history，node 环境）——证明必修 3 的时序主张：
- *  - 删除静态 /home 后，根 `/` 的 redirect:'/home' 在菜单动态 addRoute 之后命中（不落 404）
- *  - viewer 未下发 /system/user → 命中 catch-all 404（FE3）
- *
- * 用真实 constantRoutes + 真实 buildRoutes 装配；把组件替换为 stub（对象组件）以规避
- * .vue 异步加载（node 无 @vitejs/plugin-vue/DOM）——被测的是路径/结构解析，非组件渲染。
+ * 使用内存 history 检查真实导航守卫和静态、动态路由匹配。
+ * 路由组件用占位对象，页面渲染由浏览器用例覆盖。
  */
-import { describe, it, expect } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, it, expect, vi } from 'vitest'
 import { createRouter, createMemoryHistory, type RouteRecordRaw } from 'vue-router'
+import { setActivePinia } from 'pinia'
+import { setTokens } from '@/common/auth/tokenStorage'
+import { ensureDynamicRoutes, setupPermission } from '@/permission'
+import appRouter, { constantRouterMap } from '@/router'
 import constantRoutes from '@/router/routes'
-import { Layout } from '@/utils/routerHelper'
+import { store } from '@/store'
+import { usePermissionStore } from '@/store/modules/permission'
 import { buildRoutes, type RouteMenuNode } from '@/store/modules/permissionRoutes'
+import { useUserStoreWithOut } from '@/store/modules/user'
+
+vi.mock('vue-router', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('vue-router')>()
+  return { ...actual, createWebHashHistory: actual.createMemoryHistory }
+})
+vi.mock('nprogress', () => ({ default: { configure: vi.fn(), start: vi.fn(), done: vi.fn() } }))
+vi.mock('@/layout/Layout.vue', () => ({ default: {} }))
+vi.mock('@/views/Home/index.vue', () => ({ default: {} }))
+vi.mock('@/views/Login/Login.vue', () => ({ default: {} }))
+vi.mock('@/views/system/user/index.vue', () => ({ default: {} }))
+vi.mock('@/views/Error/404.vue', () => ({ default: {} }))
 
 const stub = { render: () => null }
 
@@ -19,19 +32,6 @@ const stubify = (route: any): RouteRecordRaw => ({
   component: stub,
   children: Array.isArray(route.children) ? route.children.map(stubify) : undefined,
 })
-
-const findRoute = (name: string): RouteRecordRaw => constantRoutes.find((r) => r.name === name) as RouteRecordRaw
-
-/**
- * 复刻 router/index.ts 的 constantRouterMap（根容器 hidden + 常量路由）。
- * ⚠ 从真实 constantRoutes 整表派生（仅 Redirect/Profile/MyOrg/TicketCreate/TicketDetail 单独挂根容器——带 Layout 的
- *   常驻页），杜绝手挑漂移——历史测试手列 Login/ChangePassword 而漏 SessionError，
- *   导致死路由 49/49 假绿。
- */
-const constantRouterMap: RouteRecordRaw[] = [
-  { path: '/', component: Layout, redirect: '/home', meta: { hidden: true }, children: [findRoute('Redirect'), findRoute('Profile'), findRoute('MyOrg'), findRoute('TicketCreate'), findRoute('TicketDetail')] },
-  ...constantRoutes.filter((r) => !['Redirect', 'Profile', 'MyOrg', 'TicketCreate', 'TicketDetail'].includes(r.name as string)),
-]
 
 const buildRouter = (menus: RouteMenuNode[]) => {
   const router = createRouter({
@@ -55,16 +55,73 @@ const systemMenu: RouteMenuNode = {
   ],
 }
 
-describe('路由装配（内存 history）', () => {
-  it('admin：push("/") 经根 redirect 命中动态 /home（登录后不落 404）', async () => {
-    const router = buildRouter([homeMenu, systemMenu])
-    await router.push('/')
-    expect(router.currentRoute.value.path).toBe('/home')
-    expect(router.currentRoute.value.name).toBe('home_page')
-    // home 渲染在 Layout 父容器之下（侧栏/顶栏在位）：matched = [父 /home, 子 '']
-    expect(router.currentRoute.value.matched.map((m) => m.path)).toEqual(['/home', '/home'])
+describe('实际导航守卫（内存 history）', () => {
+  beforeAll(() => {
+    setActivePinia(store)
+    setupPermission()
   })
 
+  beforeEach(async () => {
+    useUserStoreWithOut().resetState()
+    await appRouter.push('/login')
+  })
+
+  afterEach(() => vi.restoreAllMocks())
+
+  function startSession(menus: RouteMenuNode[], permissions: string[] = []) {
+    const user = useUserStoreWithOut()
+    setTokens({ access_token: 'test-access', refresh_token: 'test-refresh' })
+    vi.spyOn(user, 'loadSession').mockImplementation(async () => {
+      user.rawMenus = menus
+      user.permissions = permissions
+      user.sessionLoaded = true
+    })
+    return user
+  }
+
+  it.each([
+    { name: '空菜单', menus: [] },
+    { name: '无首页绑定的自定义菜单', menus: [systemMenu] },
+  ])('$name 从根地址和首页深链进入工作台', async ({ menus }) => {
+    startSession(menus)
+    await appRouter.push('/')
+    expect(appRouter.currentRoute.value.name).toBe('home_page')
+    expect(appRouter.currentRoute.value.path).toBe('/home')
+    expect(appRouter.currentRoute.value.matched.map(({ path }) => path)).toEqual(['/', '/home'])
+    await appRouter.push('/home')
+    expect(appRouter.currentRoute.value.name).toBe('home_page')
+  })
+
+  it('保留已下发的首页菜单且只注册一条首页路由，清会话后工作台仍可匹配', async () => {
+    const user = startSession([homeMenu, systemMenu], ['route:/system/user'])
+    await user.loadSession()
+    await ensureDynamicRoutes()
+    expect(usePermissionStore().routers.filter(({ path, meta }) => path === '/home' && !meta?.hidden)).toHaveLength(1)
+    expect(appRouter.getRoutes().filter(({ path }) => path === '/home').map(({ name }) => name)).toEqual(['home_page'])
+    await appRouter.push('/')
+    expect(appRouter.currentRoute.value.name).toBe('home_page')
+    user.resetState()
+    expect(appRouter.resolve('/home').name).toBe('home_page')
+    expect(appRouter.resolve('/system/user').name).toBe('NotFound')
+  })
+
+  it('首跳装配动态菜单后保留查询参数和页内锚点', async () => {
+    startSession([systemMenu], ['route:/system/user'])
+    await appRouter.push('/system/user?name=%E7%94%B2&role=viewer&role=auditor#results')
+    const result = appRouter.currentRoute.value
+    expect(result.name).toBe('system_user')
+    expect(result.query).toEqual({ name: '甲', role: ['viewer', 'auditor'] })
+    expect(result.hash).toBe('#results')
+  })
+
+  it('未登录访问首页仍先进入登录页', async () => {
+    await appRouter.push('/home')
+    expect(appRouter.currentRoute.value.name).toBe('Login')
+    expect(appRouter.currentRoute.value.query.redirect).toBe('/home')
+  })
+})
+
+describe('路由装配（内存 history）', () => {
   it('admin：/system/user 命中下发页面', async () => {
     const router = buildRouter([homeMenu, systemMenu])
     await router.push('/system/user')

@@ -4,15 +4,16 @@
  * §3.4：路由级兜底——菜单树本身已过滤可见性，此层防御「用户手输 URL 直抵」。
  * 码由后端 `GET /user/permissions` 下发（admin/superadmin 由后端全量展开）。
  *
- * 本模块无副作用、不依赖 store/router，可在 node 环境直接单测。
+ * 本模块除 HOME_PATH 常量外无副作用、不依赖 store/router，可在 node 环境直接单测。
  */
+import { HOME_PATH } from './routes'
 
 /** 权限码前缀（路由级） */
 export const ROUTE_CODE_PREFIX = 'route:'
 
 /**
  * 无条件豁免的路径：
- * - `/home`：公共工作台，种子 home 对所有登录用户可见
+ * - `/home`：工作台（常量路由——登录后保底可达，无 route: 码要求）
  * - `/login`、`/change-password`、`/session-error`：白名单页（守卫 step 1 已放行，此处双保险）
  * - `/403`：无权限页自身（不豁免会自锁——跳入后再校验永无 route:/403 码）
  * - `/profile`：个人中心（§3.2④ 菜单外静态补充路由——无 route: 码，任何登录用户可达）
@@ -21,7 +22,7 @@ export const ROUTE_CODE_PREFIX = 'route:'
  *   菜单行惰性化后无 route: 码，任何登录用户可达）
  * redirect 中转、404 页在 isExemptRoute 内另行判定。
  */
-export const ROUTE_EXEMPT_PATHS = ['/home', '/login', '/change-password', '/session-error', '/403', '/profile', '/my-org', '/messages']
+export const ROUTE_EXEMPT_PATHS = [HOME_PATH, '/login', '/change-password', '/session-error', '/403', '/profile', '/my-org', '/messages']
 
 /** 404 页自身（catch-all 命中时的路由名）——不参与校验，否则会自锁 */
 const NOT_FOUND_ROUTE_NAME = 'NotFound'

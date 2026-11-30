@@ -80,4 +80,16 @@ test('拖拽排序：交换页签顺序且顺序持久化', async ({ page }) => 
   await expect(tabs(page)).toHaveCount(3)
   const restored = await tabs(page).allInnerTexts()
   expect(restored, '拖后顺序经持久化恢复保持').toEqual([before[0], before[2], before[1]])
+
+  await page.getByRole('link', { name: '返回首页', exact: true }).press('Enter')
+  await expect(page).toHaveURL(/#\/home$/)
+  await page.goto('/#/system/user')
+  await page.getByRole('button', { name: '更多标签页操作', exact: true }).click()
+  await page.getByRole('menuitem', { name: '关闭全部标签页', exact: true }).click()
+  await expect(page).toHaveURL(/#\/home$/)
+  await expect(tabs(page)).toHaveCount(1)
+
+  await page.goto('/#/missing-workspace')
+  await page.getByRole('button', { name: '返回首页', exact: true }).press('Enter')
+  await expect(page).toHaveURL(/#\/home$/)
 })

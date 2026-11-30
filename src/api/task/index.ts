@@ -9,6 +9,7 @@
  * - submitted_by=me：zhuzhao 代理替换为 actor（username）透传（W5 随批件）
  */
 import request from '@vea/request'
+import type { AxiosRequestConfig } from 'axios'
 
 /** 执行记录行（RunView 投影——params 是字符串快照非对象） */
 export interface TaskRunRow {
@@ -122,8 +123,9 @@ export interface RunListQuery {
 
 export async function listRunsApi(
   params: { page: number; page_size: number } & RunListQuery,
+  config?: Pick<AxiosRequestConfig, '_silentError'>,
 ): Promise<{ list: TaskRunRow[]; total: number }> {
-  const data = await request.get('/api/v1/runs', { params })
+  const data = await request.get('/api/v1/runs', { params, ...config })
   return data as unknown as { list: TaskRunRow[]; total: number }
 }
 

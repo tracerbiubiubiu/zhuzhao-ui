@@ -16,7 +16,7 @@ import { getBadgesApi } from '@/api/ticket'
 const router = useRouter()
 const badges = useQuery({
   queryKey: ['badge'],
-  queryFn: getBadgesApi,
+  queryFn: () => getBadgesApi(),
   refetchInterval: 60_000,
 })
 const todo = computed(() => typeof badges.data.value?.todo === 'number' ? badges.data.value.todo : 0)
