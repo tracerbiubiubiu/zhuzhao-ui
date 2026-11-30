@@ -54,7 +54,10 @@ async function saveDraft(auth: Auth, code: string, fields: Array<{ field_key: st
     body: {
       code,
       states: ['open', 'assigned', reviewStatus, 'closed'],
-      transitions: { open: ['assigned'], assigned: [reviewStatus], [reviewStatus]: ['closed'] },
+      // 第18项 m293：补合法直达边 open→closed 与 closed→open（同 Core
+      // type_lifecycle_integration_test.go TestPhase6TypeFreezeDirectPublication 的
+      // open→closed→open 图语义），支持在途办结与发布后重开续核
+      transitions: { open: ['assigned', 'closed'], assigned: [reviewStatus], [reviewStatus]: ['closed'], closed: ['open'] },
       transition_meta: {
         [`assigned>${reviewStatus}`]: {
           roles: ['assignee'],
@@ -88,6 +91,26 @@ function reviewHistory(id: string): Array<{ user_id: string; from_value: string;
   } catch {
     throw new Error('候选工单历史回读失败')
   }
+}
+
+/** 正式 transition 入口办结/重开（m293：禁删除或 SQL 改状态）。依 revision/
+ *  definition 幂等合同：Idempotency-Key + expected_revision + definition_version。
+ *  Core handler response.OK(c, ticket)——经 mustData 解实际 API 信封。 */
+async function formalTransition(auth: Auth, id: string, to: string, label: string): Promise<TicketFacts> {
+  const before = await readTicket(auth, id)
+  const after = await mustData(api<TicketFacts>('/api/v1/tickets/transition', {
+    ...auth, method: 'POST', headers: { 'Idempotency-Key': randomUUID() },
+    body: { id, to, expected_revision: before.revision, definition_version: before.definition_ref.definition_version },
+  }), label)
+  expect(after, label).toMatchObject({ id, status: to, definition_ref: before.definition_ref })
+  expect(after.revision, label).toBe(String(BigInt(before.revision) + 1n))
+  return after
+}
+
+/** 回读建单用已发布表单（固定 Core 返回结构：{type, fields, definition_ref}）。 */
+async function readPublishedForm(auth: Auth, code: string): Promise<{ fields: Array<{ field_key: string }>; definition_ref: TicketDefinitionRef }> {
+  return mustData(api<{ fields: Array<{ field_key: string }>; definition_ref: TicketDefinitionRef }>(
+    `/api/v1/ticket-types/${code}/published`, auth), '回读已发布建单表单')
 }
 
 async function startReview(page: Page, id: string, version: string, requiresEnvironment: boolean) {
@@ -171,7 +194,7 @@ test('B2 第4–5项：已发布规则固定，办理人一次提交整改证据
   }
 
   try {
-    const { ticketA, ticketB, definitionA, definitionB } = await test.step('发布 A、保存 B 草稿并确认 A 仍可建单、发布 B', async () => {
+    const { ticketA, ticketB, definitionA, definitionB } = await test.step('发布 A、在途冻结发布 B、正式办结后解冻并重开续核', async () => {
       await saveDraft(adminAuth, type.code, [repair, evidence])
       const unpublished = await api(`/api/v1/ticket-types/${type.code}/published`, adminAuth)
       expect(unpublished.status, '首次发布前，新草稿没有可建单的表单').toBe(503)
@@ -182,13 +205,41 @@ test('B2 第4–5项：已发布规则固定，办理人一次提交整改证据
 
       await saveDraft(adminAuth, type.code, [repair, evidence, environment])
       await waitUserRateBudget()
-      await createInBrowser('B2 B草稿期间按 A 建单', a, false)
+      const mid = await createInBrowser('B2 B草稿期间按 A 建单', a, false)
 
+      // 类型冻结（m293 复现锚点：Core TestPhase6TypeFreezeDirectPublication——
+      // 工单状态合同下非终态（终态=closed/rejected）即在途，图叶也计数）：
+      // 两张 A 票 open 在途时，真发布阶段（非预览）必须 409/10005 拒绝。
+      // mustData 格式=<label> 失败：http=<status> code=<code> message=…——
+      // 精确锚定「发布工单类型」label+类型码+409+10005，意外成功则此处明确失败
+      await expect(publishTicketType(adminAuth.token, type.code)).rejects.toThrow(
+        `发布工单类型 ${type.code} 失败：http=409 code=10005 `)
+
+      // 冻结期间已发布表单回读：正式版本/指纹仍为 A，字段集仍 A（无 environment）
+      const frozenForm = await readPublishedForm(adminAuth, type.code)
+      expect(frozenForm.definition_ref).toEqual(a)
+      expect(frozenForm.fields.map(field => field.field_key).sort()).toEqual(['evidence', 'repair'])
+
+      // 正式 transition 入口办结两张在途 A 票（open→closed；禁删除/SQL 改状态）
+      await formalTransition(adminAuth, first, 'closed', '办结在途 A 票一')
+      await formalTransition(adminAuth, mid, 'closed', '办结在途 A 票二')
+      expect((await readTicket(adminAuth, first)).status, 'A 票一闭环').toBe('closed')
+      expect((await readTicket(adminAuth, mid)).status, 'A 票二闭环').toBe('closed')
+
+      // 办结解冻：发布 B，版号与指纹必须区别于 A
       const b = await publishTicketType(adminAuth.token, type.code)
       expect(b.definition_version).not.toBe(a.definition_version)
       expect(b.definition_hash).not.toBe(a.definition_hash)
       await waitUserRateBudget()
       const second = await createInBrowser('B2 B版整改工单', b, true)
+
+      // 发布 B 后经正式动作重开需续核的旧 A（closed→open）——旧版/指纹仍固定可办理
+      await formalTransition(adminAuth, first, 'open', '重开续核旧 A 票')
+      expect(await readTicket(adminAuth, first)).toMatchObject({
+        status: 'open', definition_resolution: 'exact', definition_ref: a,
+      })
+      // 保持关闭的 A 票二不受发布/重开波及
+      expect((await readTicket(adminAuth, mid)).status).toBe('closed')
       return { ticketA: first, ticketB: second, definitionA: a, definitionB: b }
     })
 
