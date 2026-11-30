@@ -1,24 +1,17 @@
 <script setup lang="ts">
-/**
- * 情报查询页（S9 B9-1 菜单行落成页面——viewNames 守卫要求 visible 种子须有
- * 视图文件；B9-1 只交付了查询端点，页面=查询表单+结果展示+本机查询流水）。
- *
- * 查询流水为**本机 localStorage 追加式日志**（按 employee_no 隔离、每笔一条、
- * 时间降序、不可删除、上限 500 条滚动淘汰最旧）——后端 intel_cache 仅缓存
- * 代理无列表端点，跨端查询史待后端补端点后切换。附：今日/周/月/累计查询
- * 次数徽标 + 趋势抽屉（日粒度柱状图，近 7/14/30 天可切）、类型/关键字/
- * 日期范围即时筛选、结果「结构化 / 原始 JSON」双视图（原始便于复制粘贴）。
- */
+// 本机查询历史按工号存放成功元数据，最多保留 500 条，不存结果快照。
+// 历史按类型和值聚合，使用客户端分组分页。
 import { formatDateTime, formatDateTimeShort } from '@/utils/datetime'
 import { apiReadError } from '@/utils/apiError'
-import { computed, nextTick, onDeactivated, onScopeDispose, ref } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, onScopeDispose, ref, watch } from 'vue'
 import {
   ElAlert, ElButton, ElCard, ElDatePicker, ElDrawer, ElEmpty, ElInput, ElMessage, ElOption,
-  ElRadioButton, ElRadioGroup, ElSelect, ElTable, ElTableColumn, ElTag,
-ElPagination, ElTabPane, ElTabs,
+  ElPagination, ElRadioButton, ElRadioGroup, ElSelect, ElTag,
 } from 'element-plus'
-import { useTableFit, useDatePresetRange} from '@vea/hooks'
+import { useDatePresetRange } from '@vea/hooks'
 import { queryIntelApi } from '@/api/intel'
+import { getSessionGeneration } from '@/common/auth/tokenStorage'
+import { classifySessionLoadError } from '@/router/sessionError'
 import { useUserStore } from '@/store/modules/user'
 import IntelResult from './IntelResult.vue'
 
@@ -34,6 +27,7 @@ const result = ref<unknown>(null)
 /** JSON null 也是成功结果，是否已查询不能由结果值推断。 */
 const hasResult = ref(false)
 const stale = ref(false)
+const refreshFailed = ref(false)
 const fetchedAt = ref('')
 const expiresAt = ref('')
 const hitCount = ref(0)
@@ -43,18 +37,22 @@ const lastType = ref('')
 const queriedAt = ref('')
 const queryError = ref('')
 const queryInput = ref<{ focus(): void }>()
+const historyOpen = ref(false)
+const accessDenied = ref(false)
+const resultView = ref<'pretty' | 'raw'>('pretty')
+let session = getSessionGeneration()
 let querySeq = 0
-function pauseQuery() { querySeq++; loading.value = false }
+let pendingTarget: { type: string; value: string } | undefined
+
+function pauseQuery() {
+  querySeq++
+  pendingTarget = undefined
+  loading.value = false
+}
+
+onActivated(() => { if (session !== getSessionGeneration()) resetWorkspace() })
 onDeactivated(pauseQuery)
 onScopeDispose(pauseQuery)
-/** 结果展示形态：结构化键值树 / 原始 JSON（复制粘贴友好） */
-const resultView = ref<'pretty' | 'raw'>('pretty')
-/** 页内双 Tab（2026-10-28 走查批）：查询页聚焦表单+结果；历史页独立承载分组/分页/筛选 */
-const activeTab = ref<'query' | 'history'>('query')
-/** 组表时间列标签（组行=最近一次；子行=该次） */
-const dateLabel = '查询时间（组=最近）'
-
-// ─── 本机查询流水（localStorage 按 employee_no 隔离；追加式、时间降序）───
 
 interface IntelHistoryEntry {
   type: string
@@ -67,47 +65,87 @@ interface IntelHistoryEntry {
 
 const HISTORY_CAP = 500
 const userStore = useUserStore()
-const historyKey = computed(() => `intel-history:${userStore.profile?.employee_no || 'anonymous'}`)
-const historyTable = ref()
+const accountId = computed(() => userStore.profile?.id)
+const canQuery = computed(() => !!accountId.value && userStore.hasRoute('/intel'))
+const historyKey = computed(() => {
+  const employee = userStore.profile?.employee_no
+  return canQuery.value && employee ? `intel-history:${employee}` : undefined
+})
 
-function loadHistory(): IntelHistoryEntry[] {
+function loadHistory(key: string | undefined): IntelHistoryEntry[] {
+  if (!key) return []
   try {
-    const raw = localStorage.getItem(historyKey.value)
-    const arr = raw ? (JSON.parse(raw) as IntelHistoryEntry[]) : []
-    // 结构不合法的存量数据静默丢弃（本地缓存语义，不阻塞页面）
-    return Array.isArray(arr)
-      ? arr.filter((e) => e && typeof e.type === 'string' && typeof e.value === 'string' && typeof e.ts === 'number')
-      : []
+    const raw = localStorage.getItem(key)
+    const entries = raw ? JSON.parse(raw) as IntelHistoryEntry[] : []
+    return Array.isArray(entries) ? entries.filter(
+      entry => entry && Object.hasOwn(TYPE_LABELS, entry.type) && typeof entry.value === 'string'
+        && Number.isFinite(entry.ts) && typeof entry.stale === 'boolean' && Number.isFinite(entry.hit_count),
+    ).slice(0, HISTORY_CAP) : []
   } catch {
     return []
   }
 }
 
-const history = ref<IntelHistoryEntry[]>(loadHistory())
+const history = ref<IntelHistoryEntry[]>(loadHistory(historyKey.value))
 
-function persistHistory() {
+function recordHistory(key: string | undefined, entry: IntelHistoryEntry) {
+  history.value = [entry, ...history.value].slice(0, HISTORY_CAP)
+  if (!key) return
   try {
-    localStorage.setItem(historyKey.value, JSON.stringify(history.value))
+    localStorage.setItem(key, JSON.stringify(history.value))
   } catch {
-    // 配额满等写入失败静默忽略——内存列表仍可用，下次成功写入覆盖
+    // 保留本页内存历史，存储不可用不影响查询。
   }
 }
 
-/** 追加式流水：每笔查询一条记录（不去重——查询次数统计依赖逐笔留痕）。
- *  不存 result 快照（09 号 A.6 定论）：同键重查命中缓存近零成本覆盖「回看」诉求；
- *  取证/审计诉求走服务端查询日志端点（触发驱动登记）——本机快照自证无效。 */
-function recordHistory(entry: IntelHistoryEntry) {
-  history.value.unshift(entry)
-  if (history.value.length > HISTORY_CAP) history.value.length = HISTORY_CAP
-  persistHistory()
+function clearResult() {
+  hasResult.value = false
+  result.value = null
+  stale.value = false
+  refreshFailed.value = false
+  fetchedAt.value = ''
+  expiresAt.value = ''
+  hitCount.value = 0
+  lastType.value = ''
+  lastValue.value = ''
+  queriedAt.value = ''
 }
 
-/** 历史只回填当前表单；显式查询才向服务端重查，不展示历史快照。 */
+function clearWorkspace() {
+  pauseQuery()
+  clearResult()
+  value.value = ''
+  intelType.value = 'ip'
+  queryError.value = ''
+  history.value = []
+  historyOpen.value = false
+  trendOpen.value = false
+  resultView.value = 'pretty'
+  resetFilters()
+}
+
+function resetWorkspace() {
+  session = getSessionGeneration()
+  accessDenied.value = false
+  clearWorkspace()
+  history.value = loadHistory(historyKey.value)
+}
+
 function rerun(row: { type: string; value: string }) {
+  if (session !== getSessionGeneration()) resetWorkspace()
+  if (!canQuery.value || accessDenied.value) return
+  if (pendingTarget && (row.type !== pendingTarget.type || row.value !== pendingTarget.value)) pauseQuery()
+  if (row.type !== lastType.value || row.value !== lastValue.value) {
+    clearResult()
+    queryError.value = ''
+  }
   intelType.value = row.type
   value.value = row.value
-  activeTab.value = 'query'
-  void nextTick(() => queryInput.value?.focus())
+  historyOpen.value = false
+  const currentSession = session
+  void nextTick(() => {
+    if (currentSession === getSessionGeneration() && canQuery.value && !accessDenied.value) queryInput.value?.focus()
+  })
 }
 
 // ─── 查询次数统计（今日/本周/本月/累计 + 近 14 天逐日柱图）───
@@ -236,14 +274,11 @@ function resetFilters() {
 // 存储仍为追加式流水（统计依赖）；展示层按 类型+值 聚合——组行=汇总（次数/最近），
 // children=逐次记录（默认收起，展开见明细）。
 interface HistoryGroupRow {
-  isGroup: true
   key: string
   type: string
   value: string
   count: number
   lastTs: number
-  lastStale: boolean
-  lastHit: number
   children: IntelHistoryEntry[]
 }
 
@@ -251,10 +286,10 @@ const groupedHistory = computed<HistoryGroupRow[]>(() => {
   const map = new Map<string, HistoryGroupRow>()
   // filteredHistory 本身时间降序（追加式 unshift）——首见即最近
   for (const e of filteredHistory.value) {
-    const key = `${e.type}|${e.value}`
+    const key = JSON.stringify([e.type, e.value])
     let g = map.get(key)
     if (!g) {
-      g = { isGroup: true, key, type: e.type, value: e.value, count: 0, lastTs: e.ts, lastStale: e.stale, lastHit: e.hit_count, children: [] }
+      g = { key, type: e.type, value: e.value, count: 0, lastTs: e.ts, children: [] }
       map.set(key, g)
     }
     g.count += 1
@@ -270,44 +305,67 @@ const pagedGroups = computed(() =>
   groupedHistory.value.slice((groupedPage.value - 1) * groupedPageSize.value, groupedPage.value * groupedPageSize.value),
 )
 
-useTableFit(historyTable, () => pagedGroups.value)
+watch([accountId, canQuery, historyKey], resetWorkspace, { flush: 'sync' })
+watch([filterType, filterKeyword, filterRange, groupedPageSize], () => { groupedPage.value = 1 })
 
 // ─── 查询 ───
 
 async function query() {
-  const v = value.value.trim()
-  if (!v) {
+  if (session !== getSessionGeneration()) resetWorkspace()
+  if (!canQuery.value || accessDenied.value) return
+  const indicator = value.value.trim()
+  if (!indicator) {
     ElMessage.warning('请输入查询值')
     return
   }
-  const type = intelType.value
+
+  const target = { type: intelType.value, value: indicator }
+  const historyStorageKey = historyKey.value
+  const owner = accountId.value
+  const generation = session
   const seq = ++querySeq
+  const isCurrent = () => seq === querySeq && generation === getSessionGeneration()
+    && owner === accountId.value && canQuery.value && !accessDenied.value
+  pendingTarget = target
   loading.value = true
-  hasResult.value = false
-  result.value = null
   queryError.value = ''
+  if (target.type !== lastType.value || target.value !== lastValue.value) clearResult()
   try {
-    const data = await queryIntelApi(type, v)
-    if (seq !== querySeq) return
+    const data = await queryIntelApi(target.type, target.value)
+    if (!isCurrent()) return
     result.value = data.result
     hasResult.value = true
     stale.value = data.stale
+    refreshFailed.value = false
     fetchedAt.value = data.fetched_at
     expiresAt.value = data.expires_at ?? ''
     hitCount.value = data.hit_count ?? 0
-    lastType.value = type
-    lastValue.value = v
-    queriedAt.value = new Date().toISOString()
-    recordHistory({ type, value: v, ts: Date.now(), stale: data.stale, hit_count: data.hit_count ?? 0 })
+    lastType.value = target.type
+    lastValue.value = target.value
+    const now = Date.now()
+    queriedAt.value = new Date(now).toISOString()
+    recordHistory(historyStorageKey, { ...target, ts: now, stale: data.stale, hit_count: hitCount.value })
   } catch (err) {
-    if (seq === querySeq) queryError.value = apiReadError(err, '查询失败，请重试')
+    if (!isCurrent()) return
+    const status = (err as { response?: { status?: number } })?.response?.status
+    if (status === 403 || (status === 401 && classifySessionLoadError(err) === 'terminal')) {
+      accessDenied.value = true
+      clearWorkspace()
+    } else if (hasResult.value) {
+      refreshFailed.value = true
+    }
+    queryError.value = apiReadError(err, '查询失败，请重试')
   } finally {
-    if (seq === querySeq) loading.value = false
+    if (isCurrent()) {
+      loading.value = false
+      pendingTarget = undefined
+    }
   }
 }
 
 /** 复制原始 JSON（等宽视图内容同源——复制即所得） */
 async function copyRaw() {
+  if (session !== getSessionGeneration() || !canQuery.value || accessDenied.value || !hasResult.value) return
   try {
     await navigator.clipboard.writeText(JSON.stringify(result.value, null, 2))
     ElMessage.success('已复制结果 JSON')
@@ -339,150 +397,128 @@ function formatIsoMin(iso: string): string {
 
 <template>
   <div class="fill-page">
-    <el-card shadow="never">
-      <el-tabs v-model="activeTab" class="fill-tabs">
-        <el-tab-pane label="查询" name="query">
-        <div class="flex items-center gap-2 mb-3">
-        <el-select v-model="intelType" class="!w-[120px]">
-          <el-option label="IP" value="ip" />
-          <el-option label="域名" value="domain" />
-          <el-option label="Hash" value="hash" />
-          <el-option label="URL" value="url" />
-        </el-select>
-        <el-input
-          ref="queryInput" v-model="value" :placeholder="`查询值（${TYPE_LABELS[intelType] ?? 'IP/域名/hash/url'}）`"
-          class="!w-[320px]" maxlength="200" data-testid="intel-value" @keyup.enter="query"
-        />
-        <el-button type="primary" :loading="loading" data-testid="intel-query" @click="query">查询</el-button>
-      </div>
-      <el-alert v-if="queryError" :title="queryError" type="error" :closable="false" />
-      <template v-if="hasResult">
-        <div class="flex flex-wrap items-center gap-2 mb-2 text-xs text-gray-500">
-          <el-tag size="small">{{ TYPE_LABELS[lastType] ?? lastType }} · {{ lastValue }}</el-tag>
-          <el-tag v-if="stale" type="warning" size="small">过期缓存（本次返回最近缓存结果）</el-tag>
-          <span>本次查询：{{ formatDateTime(queriedAt) }}</span>
-          <span>数据时间：{{ fetchedAt }}</span>
-          <span v-if="hitCount > 0" class="text-gray-400">缓存命中 {{ hitCount }} 次</span>
-          <span v-if="expiresAt" class="text-gray-400">缓存至 {{ formatIsoMin(expiresAt) }}（{{ ttlText(expiresAt) }}）</span>
-          <div class="ml-auto flex items-center gap-2">
-            <el-radio-group v-model="resultView" size="small">
-              <el-radio-button value="pretty">结构化</el-radio-button>
-              <el-radio-button value="raw">JSON</el-radio-button>
-            </el-radio-group>
-            <el-button size="small" @click="copyRaw">复制</el-button>
+    <el-card shadow="never" class="intel-workspace">
+      <div v-if="canQuery && !accessDenied" class="intel-columns">
+        <aside class="intel-history" aria-labelledby="intel-history-title">
+          <h2 id="intel-history-title" class="intel-history-title text-base font-semibold">本机最近查询</h2>
+          <el-button
+            class="intel-history-toggle" :aria-expanded="historyOpen" aria-controls="intel-history-panel"
+            @click="historyOpen = !historyOpen"
+          >{{ historyOpen ? '收起本机历史' : '展开本机历史' }}</el-button>
+          <div id="intel-history-panel" class="intel-history-panel" :class="{ 'is-open': historyOpen }">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--el-text-color-secondary)]">
+              <span v-for="s in stats" :key="s.label">{{ s.label }} <strong>{{ s.count }}</strong> 次</span>
+              <el-button link type="primary" size="small" @click="trendOpen = true">查询趋势</el-button>
+            </div>
+
+            <div class="intel-history-filters">
+              <el-select v-model="filterType" aria-label="历史查询类型" placeholder="全部类型" clearable>
+                <el-option label="全部类型" value="" />
+                <el-option v-for="(label, kind) in TYPE_LABELS" :key="kind" :label="label" :value="kind" />
+              </el-select>
+              <el-input v-model="filterKeyword" aria-label="历史关键字" placeholder="查询值关键字" clearable />
+              <el-radio-group
+                :model-value="datePreset" size="small" aria-label="历史查询日期"
+                @update:model-value="applyDatePreset"
+              >
+                <el-radio-button value="">全部</el-radio-button>
+                <el-radio-button value="7d">近 7 天</el-radio-button>
+                <el-radio-button value="30d">近 30 天</el-radio-button>
+                <el-radio-button value="custom">自定义</el-radio-button>
+              </el-radio-group>
+              <el-date-picker
+                v-if="datePreset === 'custom'"
+                v-model="filterRange" type="daterange" value-format="YYYY-MM-DD" format="MM-DD"
+                start-placeholder="起始日期" end-placeholder="结束日期" class="intel-daterange"
+              />
+              <el-button v-if="filterType || filterKeyword || datePreset" size="small" @click="resetFilters">重置历史筛选</el-button>
+            </div>
+
+            <ul v-if="pagedGroups.length" class="intel-history-list">
+              <li v-for="group in pagedGroups" :key="group.key">
+                <button
+                  type="button" class="intel-history-entry" :aria-label="`回填 ${TYPE_LABELS[group.type]} ${group.value}`"
+                  @click="rerun(group)"
+                >
+                  <span class="intel-history-value"><el-tag size="small" effect="plain">{{ TYPE_LABELS[group.type] }}</el-tag> {{ group.value }}</span>
+                  <span class="intel-history-meta">
+                    最近 {{ formatTs(group.lastTs) }} · {{ group.count }} 次
+                    <span v-if="group.children[0]?.stale"> · 陈旧缓存</span>
+                  </span>
+                </button>
+                <details v-if="group.count > 1" class="intel-history-occurrences">
+                  <summary>逐次查询</summary>
+                  <ul>
+                    <li v-for="(entry, index) in group.children" :key="index">
+                      {{ formatTs(entry.ts) }}<span v-if="entry.stale"> · 陈旧缓存</span>
+                      <span v-else-if="entry.hit_count > 0"> · 缓存计数 {{ entry.hit_count }}</span>
+                    </li>
+                  </ul>
+                </details>
+              </li>
+            </ul>
+            <el-empty
+              v-else :description="history.length ? '无匹配记录' : '暂无记录'"
+              :image-size="54"
+            />
+            <el-pagination
+              v-if="groupedHistory.length" v-model:current-page="groupedPage" v-model:page-size="groupedPageSize"
+              class="intel-history-pagination" size="small" :page-sizes="[20, 50, 100]"
+              :total="groupedHistory.length" layout="total, sizes, prev, next"
+            />
           </div>
-        </div>
-        <div
-          v-if="resultView === 'pretty'" class="overflow-auto max-h-[360px] rounded p-1"
-          style="background: var(--el-fill-color-light)"
-        >
-          <IntelResult :data="result" />
-        </div>
-        <pre v-else class="text-xs bg-gray-50 dark:bg-gray-800 p-3 rounded overflow-auto max-h-[360px]">{{ JSON.stringify(result, null, 2) }}</pre>
-      </template>
-        <el-empty v-else-if="!queryError && !loading" description="输入查询值开始" :image-size="60" />
-        </el-tab-pane>
+        </aside>
 
-        <el-tab-pane label="查询历史" name="history" lazy>
-        <!-- 统计徽标（聚合口径；逐日趋势在「趋势」抽屉） -->
-        <div class="flex flex-wrap items-center gap-3 mb-3">
-          <span v-for="s in stats" :key="s.label" class="text-xs text-gray-500">
-            {{ s.label }} <span class="font-semibold text-sm">{{ s.count }}</span> 次
-          </span>
-          <el-button link type="primary" size="small" @click="trendOpen = true">趋势</el-button>
-        </div>
-
-        <!-- 筛选栏（客户端即时过滤）：类型/关键字 + 快捷日期段（自定义按需弹出，省常驻宽） -->
-        <div class="flex flex-wrap items-center gap-3 mb-3">
-          <el-select v-model="filterType" class="!w-[110px]" @change="groupedPage = 1">
-            <el-option label="全部类型" value="" />
-            <el-option v-for="(l, t) in TYPE_LABELS" :key="t" :label="l" :value="t" />
-          </el-select>
-          <el-input v-model="filterKeyword" placeholder="查询值关键字" class="!w-[160px]" clearable @input="groupedPage = 1" />
-          <el-radio-group
-            :model-value="datePreset" size="small"
-            @update:model-value="(v: string | number | boolean | undefined) => applyDatePreset(v)"
-          >
-            <el-radio-button value="">全部</el-radio-button>
-            <el-radio-button value="7d">近 7 天</el-radio-button>
-            <el-radio-button value="30d">近 30 天</el-radio-button>
-            <el-radio-button value="custom">自定义</el-radio-button>
-          </el-radio-group>
-          <el-date-picker
-            v-if="datePreset === 'custom'"
-            v-model="filterRange" type="daterange" value-format="YYYY-MM-DD" format="MM-DD"
-            start-placeholder="起" end-placeholder="止" class="intel-daterange !flex-none"
-            :style="{ '--el-date-editor-width': '210px' }"
-            @change="groupedPage = 1"
-          />
-          <el-button class="ml-auto !mr-0" size="small" @click="resetFilters">重置</el-button>
-        </div>
-
-        <!-- 分组树表：组行=同查询值合并（次数/最近），展开见逐次记录；组为单位客户端分页 -->
-        <div class="min-h-0 flex-1">
-          <el-table
-            ref="historyTable" :data="pagedGroups" height="100%" row-key="key"
-            :tree-props="{ children: 'children' }" default-expand-all
-            class="history-table"
-            :row-class-name="({ row }: { row: { isGroup?: boolean } }) => (row.isGroup ? 'history-group-row' : 'history-child-row')"
-          >
-            <el-table-column label="查询值" min-width="240" show-overflow-tooltip>
-              <template #default="{ row }">
-                <el-tag v-if="row.isGroup" size="small" effect="plain" class="mr-1">{{ TYPE_LABELS[row.type as string] ?? row.type }}</el-tag>
-                <span :class="row.isGroup ? 'font-medium' : 'text-gray-400'">{{ row.value }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="次数" width="80" align="center">
-              <template #default="{ row }">
-                <el-tag v-if="row.isGroup" size="small" type="info" effect="plain">{{ row.count }} 次</el-tag>
-                <span v-else class="text-xs text-gray-400">—</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="dateLabel" width="170">
-              <template #default="{ row }">
-                {{ row.isGroup ? formatTs(row.lastTs as number) : formatTs(row.ts as number) }}
-              </template>
-            </el-table-column>
-            <el-table-column label="缓存状态" width="130">
-              <template #default="{ row }">
-                <template v-if="row.isGroup">
-                  <el-tag v-if="row.lastStale" type="warning" size="small">陈旧缓存</el-tag>
-                  <span v-else-if="row.lastHit > 0" class="text-xs text-gray-500">命中 {{ row.lastHit }} 次</span>
-                  <span v-else class="text-xs text-gray-400">首次查询</span>
-                </template>
-                <template v-else>
-                  <el-tag v-if="row.stale" type="warning" size="small">陈旧缓存</el-tag>
-                  <span v-else-if="row.hit_count > 0" class="text-xs text-gray-500">命中 {{ row.hit_count }} 次</span>
-                  <span v-else class="text-xs text-gray-400">首次查询</span>
-                </template>
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="80" fixed="right">
-              <template #default="{ row }">
-                <el-button link type="primary" size="small" @click.stop="rerun(row as { type: string; value: string })">回填</el-button>
-              </template>
-            </el-table-column>
-            <template #empty>
-              <el-empty v-if="!history.length" description="暂无查询记录——在「查询」页发起首笔查询" :image-size="60" />
-              <el-empty v-else description="无匹配记录——调整或重置筛选条件" :image-size="60" />
-            </template>
-          </el-table>
-        </div>
-
-        <!-- 分组分页（面板型：钉右+total 必显——分页统一约定） -->
-        <div class="mt-3 flex justify-end">
-          <el-pagination
-            v-model:current-page="groupedPage" v-model:page-size="groupedPageSize"
-            :page-sizes="[20, 50, 100]" :total="groupedHistory.length"
-            layout="total, sizes, prev, pager, next"
-          />
-        </div>
-        </el-tab-pane>
-      </el-tabs>
+        <section class="intel-query" aria-labelledby="intel-query-title">
+          <h1 id="intel-query-title" class="mb-4 text-xl font-semibold">情报查询</h1>
+          <form class="intel-query-form" @submit.prevent="query">
+            <el-select v-model="intelType" aria-label="查询类型">
+              <el-option v-for="(label, kind) in TYPE_LABELS" :key="kind" :label="label" :value="kind" />
+            </el-select>
+            <el-input
+              ref="queryInput" v-model="value" aria-label="查询值" :placeholder="`查询值（${TYPE_LABELS[intelType]}）`"
+              maxlength="200" data-testid="intel-value"
+            />
+            <el-button
+              type="primary" native-type="submit" :loading="loading" data-testid="intel-query"
+            >{{ hasResult || queryError ? '重新查询' : '查询' }}</el-button>
+          </form>
+          <p v-if="loading" class="my-3" role="status">正在获取情报…</p>
+          <el-alert v-if="queryError" class="my-3" :title="queryError" type="error" :closable="false" />
+          <section v-if="hasResult" class="intel-result">
+            <h2 class="text-base font-semibold">查询结果</h2>
+            <p class="intel-result-target">{{ TYPE_LABELS[lastType] ?? lastType }} · {{ lastValue }}</p>
+            <div class="intel-result-meta">
+              <span>来源：情报查询服务</span>
+              <span>本次查询：{{ formatDateTime(queriedAt) }}</span>
+              <span>数据获取：{{ formatDateTime(fetchedAt) }}</span>
+              <span v-if="expiresAt">缓存至 {{ formatIsoMin(expiresAt) }}（{{ ttlText(expiresAt) }}）</span>
+              <span v-if="hitCount > 0">缓存计数 {{ hitCount }}</span>
+              <el-tag v-if="stale" type="warning" size="small">过期缓存（本次返回最近缓存结果）</el-tag>
+            </div>
+            <p v-if="refreshFailed" class="intel-stale-result" role="status">刷新失败，仍显示上次结果</p>
+            <div class="intel-result-actions">
+              <el-radio-group v-model="resultView" aria-label="结果格式" size="small">
+                <el-radio-button value="pretty">结构化</el-radio-button>
+                <el-radio-button value="raw">JSON</el-radio-button>
+              </el-radio-group>
+              <el-button size="small" @click="copyRaw">复制结果 JSON</el-button>
+            </div>
+            <div v-if="resultView === 'pretty'" class="intel-result-body">
+              <IntelResult :data="result" />
+            </div>
+            <pre v-else class="intel-result-body intel-result-raw">{{ JSON.stringify(result, null, 2) }}</pre>
+          </section>
+          <el-empty v-else-if="!queryError && !loading" description="输入查询值开始" :image-size="60" />
+        </section>
+      </div>
+      <el-alert
+        v-else type="error" :closable="false" :title="queryError || '无权查看，请联系管理员'"
+      />
     </el-card>
 
     <!-- 查询趋势抽屉：日粒度柱状图（近 7/14/30 天）——周/月分桶见 script 注记 -->
-    <el-drawer v-model="trendOpen" title="查询趋势" size="560px">
+    <el-drawer v-model="trendOpen" title="查询趋势" size="min(560px, 100%)">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
         <el-radio-group v-model="trendRange" size="small">
           <el-radio-button :value="7">近 7 天</el-radio-button>
@@ -515,16 +551,202 @@ function formatIsoMin(iso: string): string {
 </template>
 
 <style scoped>
-/* 行点击重查——查看型列表行指针样式惯例 */
-.history-table :deep(.el-table__row) {
+.intel-workspace {
+  container-type: inline-size;
+}
+
+.intel-columns {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  grid-template-columns: minmax(0, 18rem) minmax(0, 1fr);
+  gap: 20px;
+}
+
+.intel-history,
+.intel-query {
+  min-width: 0;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.intel-history {
+  padding-inline-end: 16px;
+  border-inline-end: 1px solid var(--el-border-color-lighter);
+}
+
+.intel-history-toggle.el-button {
+  display: none;
+}
+
+.intel-history-panel,
+.intel-history-filters,
+.intel-history-list {
+  display: grid;
+  gap: 8px;
+}
+
+.intel-history-panel {
+  margin-top: 8px;
+}
+
+.intel-history-filters {
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+}
+
+.intel-history-filters .el-radio-group,
+.intel-history-pagination {
+  flex-wrap: wrap;
+}
+
+.intel-history-filters .intel-daterange {
+  width: 100%;
+}
+
+.intel-daterange :deep(.el-range-input) {
+  min-width: 0;
+}
+
+.intel-history-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.intel-history-list > li {
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: var(--el-border-radius-base);
+}
+
+.intel-history-entry {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  gap: 4px;
+  padding: 8px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--el-text-color-primary);
+  cursor: pointer;
+  text-align: start;
+}
+
+.intel-history-entry:hover {
+  background: var(--el-fill-color-light);
+}
+
+.intel-history-entry:focus-visible,
+.intel-history-occurrences summary:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -2px;
+}
+
+.intel-history-value,
+.intel-result-target {
+  overflow-wrap: anywhere;
+}
+
+.intel-history-meta,
+.intel-history-occurrences,
+.intel-result-meta {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.intel-history-occurrences {
+  padding: 0 8px 8px;
+}
+
+.intel-history-occurrences summary {
   cursor: pointer;
 }
 
-/* 自定义日期窄形态（2026-10-28 走查二批）：EP daterange 默认内宽 534px 覆盖宽度类——
-   强制 210px + 内嵌 input 收缩 + 短格式 MM-DD（值仍 YYYY-MM-DD，逻辑不变） */
-/* 内嵌 input 收缩（宽度本体走 --el-date-editor-width 变量注入——EP 官方覆盖路径） */
-:deep(.intel-daterange .el-range-input) {
+.intel-query-form {
+  display: grid;
+  grid-template-columns: 7rem minmax(0, 24rem) max-content;
+  align-items: center;
+  gap: 8px;
+}
+
+.intel-result {
+  display: grid;
+  gap: 8px;
+  margin-block-start: 16px;
+}
+
+.intel-result-meta,
+.intel-result-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.intel-result-actions .el-button {
+  margin: 0;
+}
+
+.intel-stale-result {
+  color: var(--el-color-warning-dark-2);
+}
+
+.intel-result-body {
   min-width: 0;
+  padding: 8px;
+  border-radius: var(--el-border-radius-base);
+  background: var(--el-fill-color-light);
+}
+
+.intel-result-raw {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+@container (max-width: 46rem) {
+  .intel-columns {
+    display: block;
+    overflow-y: auto;
+  }
+
+  .intel-history,
+  .intel-query {
+    overflow: visible;
+  }
+
+  .intel-history {
+    margin-block-end: 12px;
+    padding-block-end: 12px;
+    padding-inline-end: 4px;
+    border-inline-end: 0;
+    border-block-end: 1px solid var(--el-border-color-lighter);
+  }
+
+  .intel-history-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .intel-history-toggle.el-button {
+    display: inline-flex;
+  }
+
+  .intel-history-panel:not(.is-open) {
+    display: none;
+  }
+
+  .intel-query-form {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+  }
+
+  .intel-query-form .el-input {
+    width: 100%;
+  }
 }
 
 /* 趋势柱状图配色（EP 变量，暗色自适应） */

@@ -5,6 +5,9 @@
  * 树视图/固定键位/附属面板）。静态门禁对此零捕获：分页缺失是数据增长后才
  * 显形的缺口（al/types 241 行 / ticket/type 51 / 模板 84 三例同类），
  * 本用例为结构级自动拦截层（与 epImports/tableFitScan 同型）。
+ * 迁出 <el-table 的页面不因此逃逸哨兵：已知可增长的非表格分页列表登记进
+ * NON_TABLE_PAGINATED（不进豁免、不降下限），与全仓 <el-table 扫描一并
+ * 进入同一分页设施校验。
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -44,14 +47,24 @@ const EXEMPT = new Set([
   'views/task/list/index.vue', // 主体 ProTable 已分页；余为对话框内表
 ])
 
+// 非表格分页宿主登记（与 EXEMPT 同口径反写：增量必须附理由）。迁出 <el-table
+// 的可增长列表禁入豁免（「持续累积增长」的数据面），在此登记后与全仓
+// <el-table 扫描一并进入同一分页设施校验、同入下限计数。
+const NON_TABLE_PAGINATED = [
+  'views/intel/query/index.vue', // pagedGroups 分页 ul——U05 历史由 el-table 迁出，历史查询记录随使用增长
+]
+
 describe('分页覆盖哨兵（防超阈值全量渲染再犯）', () => {
-  it('全仓含 <el-table 的页面均具备分页设施（或登记豁免）', () => {
-    const hosts = walkVue(ROOT).filter((f) => {
+  it('全仓含 <el-table 的页面与登记的非表格分页列表均具备分页设施（或登记豁免）', () => {
+    const tableHosts = walkVue(ROOT).filter((f) => {
       const rel = f.slice(ROOT.length + 1)
       if (EXEMPT.has(rel)) return false
       const src = readFileSync(f, 'utf-8').replace(/<!--[\s\S]*?-->/g, '')
       return /<el-table[\s>]/.test(src)
     })
+    // 登记的非表格分页宿主与表格宿主同门校验、同入下限计数（迁出 el-table 不逃逸哨兵）
+    const registered = NON_TABLE_PAGINATED.map((rel) => join(ROOT, rel))
+    const hosts = [...new Set([...tableHosts, ...registered])]
     expect(hosts.length, '受检宿主文件数').toBeGreaterThanOrEqual(8)
 
     const violations: string[] = []
@@ -59,7 +72,12 @@ describe('分页覆盖哨兵（防超阈值全量渲染再犯）', () => {
       if (f.endsWith(join('components', 'ProTable', 'index.vue'))) continue
       const src = readFileSync(f, 'utf-8')
       const hasPager = /el-pagination|ProTable|nextCursor|next_cursor/.test(src)
-      if (!hasPager) violations.push(`${f}: 含 <el-table> 但无任何分页设施（ProTable/el-pagination/cursor）——会增长的数据面禁用全量渲染，见 docs/design/frontend-ui.md 分页统一约定`)
+      if (!hasPager) {
+        const kind = NON_TABLE_PAGINATED.includes(f.slice(ROOT.length + 1))
+          ? '登记的非表格分页列表'
+          : '含 <el-table>'
+        violations.push(`${f}: ${kind}但无任何分页设施（ProTable/el-pagination/cursor）——会增长的数据面禁用全量渲染，见 docs/design/frontend-ui.md 分页统一约定`)
+      }
     }
 
     expect(violations.join('\n'), '分页缺失（frontend-ui「全量内滚 ≤50 行且不增长」豁免外的表必须分页）').toBe('')
