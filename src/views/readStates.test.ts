@@ -11,33 +11,38 @@ import { compareInt64Desc } from '@/utils/int64'
 
 [homeSource, orgSource, alSource, messageSource].forEach(preparePage)
 
+const homeDependencies = {
+  '@/api/task': { listRunsApi: async () => ({ total: 0 }) },
+  '@/common/auth/tokenStorage': { getSessionGeneration: () => 1 },
+  '@/store/modules/user': { useUserStore: () => ({ profile: { id: 'synthetic-user' }, permissions: [] }) },
+  '@/api/org/selfService': { getMyOrgsApi: async () => [] },
+}
+
 const query = () => ({ data: ref<any>(undefined), error: ref<any>(null), isError: ref(false), isLoading: ref(false), refetch: vi.fn() })
 describe('窄范围失败与成功空态', () => {
   it('首页分来源失败不显示为零，成功空集仍显示零', async () => {
     const api = { listTicketsApi: vi.fn().mockRejectedValue(httpError(503, '工单暂不可用')) }
-    const { page, lifecycle } = setupPage(homeSource, {
-      '@/api/ticket': api, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) },
+    const { page, lifecycle } = setupPage(homeSource, { ...homeDependencies,
+      '@/api/ticket': { ...api, getBadgesApi: async () => ({ unread: 0 }) }, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) },
       '@/common/auth': { usePermission: () => ({ hasPerm: () => true, hasRoute: () => true }) },
     })
     await lifecycle.mount()
-    expect(page.stats.value.open).toBeNull()
-    expect(page.myTodo.value).toBeNull()
-    expect(page.recentError?.value ?? '').toContain('工单暂不可用')
+    expect(page.statusCards[0].reading.value.data).toBeNull()
+    expect(page.myTodo.value.data).toBeNull()
+    expect(page.recent.value.error ?? '').toContain('工单暂不可用')
     api.listTicketsApi.mockResolvedValue({ list: [], total: 0 })
     await page.loadHome()
-    expect(page.stats.value.open).toBe(0)
-    expect(page.myTodo.value).toBe(0)
-    expect(page.recentError.value).toBe('')
+    expect(page.statusCards[0].reading.value.data).toBe(0)
+    expect(page.myTodo.value.data).toBe(0)
+    expect(page.recent.value.error).toBe('')
   })
-  it('首页没有工单列表页面访问权限不发请求，各卡显示无权状态', async () => {
+  it('首页没有工单列表页面访问权限不发请求也不填充工单数据', async () => {
     const api = { listTicketsApi: vi.fn() }
-    const { page, lifecycle } = setupPage(homeSource, { '@/api/ticket': api, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) }, '@/common/auth': { usePermission: () => ({ hasPerm: () => false, hasRoute: () => false }) } })
+    const { page, lifecycle } = setupPage(homeSource, { ...homeDependencies, '@/api/ticket': { ...api, getBadgesApi: async () => ({ unread: 0 }) }, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) }, '@/common/auth': { usePermission: () => ({ hasPerm: () => false, hasRoute: () => false }) } })
     await lifecycle.mount()
     expect(api.listTicketsApi).not.toHaveBeenCalled()
-    expect(page.recentError?.value ?? '').toContain('无权')
-    expect(page.statErrors.value.open).toContain('无权')
-    expect(page.todoError.value).toContain('无权')
-    expect(page.doneError.value).toContain('无权')
+    expect([page.recent.value.data, page.myTodo.value.data, page.myDone.value.data]).toEqual([null, null, null])
+    expect(page.statusCards.every((card: { reading: { value: { data: unknown } } }) => card.reading.value.data === null)).toBe(true)
   })
   it('MyOrg 首次读取失败不会落未入组，可重试', async () => {
     const api = { getMyOrgsApi: vi.fn().mockRejectedValueOnce(httpError(503, '组织故障')).mockResolvedValueOnce([]) }
@@ -129,20 +134,20 @@ it('MyOrg 离开后旧组织回包不恢复名册，返回重读当前列表', a
 })
 
 
-it('首页按工单列表入口访问读取八组数据，不要求详情按钮权限', async () => {
+it('首页按工单列表入口访问读取七组数据，不要求详情按钮权限', async () => {
   const api = { listTicketsApi: vi.fn().mockResolvedValue({ list: [], total: 0 }) }
   const hasRoute = vi.fn((path: string) => path === '/tickets')
-  const { page, lifecycle } = setupPage(homeSource, {
-    '@/api/ticket': api, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) },
+  const { page, lifecycle } = setupPage(homeSource, { ...homeDependencies,
+    '@/api/ticket': { ...api, getBadgesApi: async () => ({ unread: 0 }) }, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) },
     '@/common/auth': { usePermission: () => ({ hasPerm: () => false, hasRoute }) },
   })
   await lifecycle.mount()
   expect(hasRoute).toHaveBeenCalledWith('/tickets')
-  expect(api.listTicketsApi).toHaveBeenCalledTimes(8)
-  expect(page.stats.value).toEqual({ open: 0, assigned: 0, in_progress: 0, closed: 0 })
-  expect(page.myTodo.value).toBe(0)
-  expect(page.myDone.value).toBe(0)
-  expect(page.recentError.value).toBe('')
+  expect(api.listTicketsApi).toHaveBeenCalledTimes(7)
+  expect(page.statusCards.map((card: { reading: { value: { data: number } } }) => card.reading.value.data)).toEqual([0, 0, 0, 0])
+  expect(page.myTodo.value.data).toBe(0)
+  expect(page.myDone.value.data).toBe(0)
+  expect(page.recent.value.error).toBe('')
 })
 
 it('首页服务端真实403只标记失败来源，其余成功空集仍显示零', async () => {
@@ -150,18 +155,18 @@ it('首页服务端真实403只标记失败来源，其余成功空集仍显示�
     if ((!params.assignee && params.status === 'open') || params.page_size === 10) throw httpError(403)
     return { list: [], total: 0 }
   })
-  const { page, lifecycle } = setupPage(homeSource, {
-    '@/api/ticket': { listTicketsApi }, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) },
+  const { page, lifecycle } = setupPage(homeSource, { ...homeDependencies,
+    '@/api/ticket': { listTicketsApi, getBadgesApi: async () => ({ unread: 0 }) }, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) },
     '@/common/auth': { usePermission: () => ({ hasPerm: () => false, hasRoute: () => true }) },
   })
   await lifecycle.mount()
-  expect(page.stats.value.open).toBeNull()
-  expect(page.statErrors.value.open).toContain('无权')
-  expect(page.stats.value.assigned).toBe(0)
-  expect(page.statErrors.value.assigned).toBeUndefined()
-  expect(page.myTodo.value).toBe(0)
-  expect(page.myDone.value).toBe(0)
-  expect(page.recentError.value).toContain('无权')
+  expect(page.statusCards[0].reading.value.data).toBeNull()
+  expect(page.statusCards[0].reading.value.error).toContain('无权')
+  expect(page.statusCards[1].reading.value.data).toBe(0)
+  expect(page.statusCards[1].reading.value.error).toBe('')
+  expect(page.myTodo.value.data).toBe(0)
+  expect(page.myDone.value.data).toBe(0)
+  expect(page.recent.value.error).toContain('无权')
 })
 
 it('MyOrg 返回或重试仍在相同组织和页码，组织消失时才回退首页', async () => {

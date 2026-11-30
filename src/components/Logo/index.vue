@@ -1,4 +1,5 @@
 <script setup lang="ts">
+  import { HOME_PATH } from '@/router/routes'
   import { computed } from 'vue'
   import { useAppStore } from '@/store/modules/app'
   import { appConfig } from '@/config/app'
@@ -32,9 +33,10 @@
         layout === 'top' || layout === 'mixed' ? `${prefixCls}--header` : '',
         'flex !h-[var(--logo-height)] items-center cursor-pointer px-10px relative decoration-none overflow-hidden'
       ]"
-      to="/"
+      :to="HOME_PATH"
+      aria-label="返回首页"
     >
-      <img src="@/assets/imgs/logo.png" class="w-38px h-38px flex-none" />
+      <img src="@/assets/imgs/logo.png" alt="" class="w-38px h-38px flex-none" />
       <!-- 常驻+透明度过渡(不随 v-if 卸载):侧栏宽度动画期间文字淡入淡出,消除闪现 -->
       <div
         :class="[

@@ -468,8 +468,8 @@ export async function getTicketStatsApi(params: TicketListQuery & { group_by: Ti
 }
 
 /** 待办角标聚合（S10 B10-3——sections 开放 map；未知 section 前端忽略） */
-export async function getBadgesApi(): Promise<Record<string, number>> {
-  const data = await request.get('/api/v1/badges')
+export async function getBadgesApi(config?: Pick<AxiosRequestConfig, '_silentError'>): Promise<Record<string, number>> {
+  const data = await request.get('/api/v1/badges', config)
   return ((data as unknown as { sections?: Record<string, number> })?.sections ?? {})
 }
 

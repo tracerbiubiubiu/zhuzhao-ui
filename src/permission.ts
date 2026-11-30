@@ -16,6 +16,7 @@ import router from './router'
 import { isLoggedIn, getSessionGeneration, SessionChangedError } from '@/common/auth/tokenStorage'
 import { NO_REDIRECT_WHITE_LIST } from './constants'
 import { checkRoutePermission } from './router/routePermission'
+import { HOME_PATH } from './router/routes'
 import { classifySessionLoadError } from './router/sessionError'
 import { usePermissionStoreWithOut } from '@/store/modules/permission'
 import { useUserStoreWithOut } from '@/store/modules/user'
@@ -44,7 +45,9 @@ export const ensureDynamicRoutes = async () => {
   const menus = userStore.rawMenus as unknown as MenuNode[]
 
   permissionStore.generateRoutes(menus).forEach((route) => {
-    router.addRoute(route as unknown as RouteRecordRaw)
+    // 首页菜单仍供侧栏显示（permissionStore.routers 不受影响），实际页面由 home_page
+    // 常量路由承载——菜单下发的 /home 去重不再 addRoute，避免同名双注册。
+    if (route.path !== HOME_PATH) router.addRoute(route as unknown as RouteRecordRaw)
   })
 
   // 404 catch-all 尾注册（必须在全部 addRoute 之后，仅一次）
@@ -87,20 +90,17 @@ export interface MenuNode {
 
 // ─── 守卫 ───
 export const setupPermission = () => {
-  router.beforeEach(async (to, _from, next) => {
+  // 返回值风格（vue-router 4）：返回 location/false/undefined。首跳重导航必须结构化
+  // 传递 path+query+hash——`{path: to.fullPath}` 会把 query/hash 塞进 path 字符串，
+  // 在部分深链（编码 query/数组 query/锚点）上丢失参数。
+  router.beforeEach(async (to) => {
     NProgress.start()
 
     // 1. 白名单直接放行
-    if (WHITE_LIST.includes(to.path)) {
-      next()
-      return
-    }
+    if (WHITE_LIST.includes(to.path)) return
 
     // 2. 无 AT → 跳登录（带 redirect）
-    if (!isLoggedIn()) {
-      next({ path: '/login', query: { redirect: to.fullPath } })
-      return
-    }
+    if (!isLoggedIn()) return { path: '/login', query: { redirect: to.fullPath } }
 
     const userStore = useUserStoreWithOut()
 
@@ -109,42 +109,35 @@ export const setupPermission = () => {
       const generation = getSessionGeneration()
       try {
         await userStore.loadSession()
-        if (generation !== getSessionGeneration()) { next(false); return }
+        if (generation !== getSessionGeneration()) return false
         await ensureDynamicRoutes()
         // 重新导航到目标（addRoute 后路由表已变，需 replace 触发匹配）。
         // ⚠ 必须按 path 重导航：`{...to}` 会保留 to.name——若初始解析在动态路由
         // 注册前落进了静态参数路由（如 /tickets/:id 吞掉 /tickets/types），
         // 按名重导航会再次命中旧匹配，菜单页 reload 后永远渲染成详情壳（S12 实证）。
-        next({ path: to.fullPath, replace: true })
-        return
+        return { path: to.path, query: to.query, hash: to.hash, replace: true }
       } catch (err) {
-        if (err instanceof SessionChangedError || generation !== getSessionGeneration()) { next(false); return }
+        if (err instanceof SessionChangedError || generation !== getSessionGeneration()) return false
         // §3.3 分段（classifySessionLoadError，与请求层 refreshAccessToken 同一哲学）：
         //  - 403+20007 → 跳改密页，绝不清会话（resetState 连 token 一起清，改密接口会 401）
         //  - 无响应/5xx/429 → 保留会话（axios 的 5xx **带** response，旧实现「有响应=终态」误清）
         //  - 其余 4xx → 终态清会话跳登录
         const kind = classifySessionLoadError(err)
-        if (kind === 'change-password') {
-          next('/change-password')
-          return
-        }
+        if (kind === 'change-password') return '/change-password'
         if (kind === 'transient') {
           console.warn('[guard] session load transient error, keeping session', err)
-          // F5/首跳没有「上一页」可回（next(false)=白屏死路）→ 落可重试错误页；
+          // F5/首跳没有「上一页」可回（白屏死路）→ 落可重试错误页；
           // 会话保留，恢复后重试即回到原目标（redirect 随 query 透传）
-          next({ path: '/session-error', query: { redirect: to.fullPath } })
-          return
+          return { path: '/session-error', query: { redirect: to.fullPath } }
         }
         userStore.resetState()
-        next({ path: '/login', query: { redirect: to.fullPath } })
-        return
+        return { path: '/login', query: { redirect: to.fullPath } }
       }
     }
 
     // 4. must_change_password → 强制跳改密页
     if (userStore.mustChangePassword && to.path !== '/change-password') {
-      next('/change-password')
-      return
+      return '/change-password'
     }
 
     // 5. route:{path} 校验（FE3——真实边界在后端三层，此处为体验层拦截手输 URL）
@@ -161,12 +154,8 @@ export const setupPermission = () => {
     if (!routeCheck.allow) {
       // 路由存在但无 route: 码 → 403（§3.2⑤）；路由不存在由 catch-all 兜底 404
       // （routePermission 对 NotFound 豁免，永不入此分支——二者不混）
-      next({ path: '/403', replace: true })
-      return
+      return { path: '/403', replace: true }
     }
-
-    // 6. 放行
-    next()
   })
 
   router.afterEach(() => {

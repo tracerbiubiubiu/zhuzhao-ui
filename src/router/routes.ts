@@ -1,17 +1,25 @@
 import type { RouteRecordRaw } from 'vue-router'
 
+/** 工作台唯一入口路径：根 redirect、Logo、关闭全部页签、403/404 返回共用同一可达目标 */
+export const HOME_PATH = '/home'
+
 /**
  * 常量路由（constantRoutes，设计 §3.2⑤）——应用启动即注册，不依赖菜单树。
  *
- * 只保留菜单词表外的常驻页：登录、强制改密、redirect 中转（TagsView 刷新用）。
+ * 常驻页：工作台、登录、强制改密、redirect 中转（TagsView 刷新用）。
  *
- * ⚠ /home 与 /system/* 此前在此静态占位，会让静态路由**优先于**后端菜单命中
- * （探针已证：侧栏对所有用户含 viewer 都显示「用户/角色/菜单/组织」，手输 URL 也能进占位页），
- * 违反 §3.2④「静态补充路由只用于菜单词表外的页」——已下线，一律交由后端菜单动态下发。
+ * ⚠ /system/* 此前静态占位会让静态路由**优先于**后端菜单命中（探针已证），
+ * 违反 §3.2④——业务页仍一律交由后端菜单动态下发。
+ * /home 与其不同：它是登录后唯一保底可达的工作台（无任何业务菜单的普通账号也要能进），
+ * 故按常量路由常驻（hidden——不进侧栏；侧栏首页入口仍由后端 home 菜单行驱动，
+ * ensureDynamicRoutes 对菜单下发的 /home 去重不再 addRoute，页面由本路由承载，
+ * 路由名同为 `home_page`，keep-alive/页签语义不变）。
  *
- * 根容器 `/`（Layout + redirect:/home）在 src/router/index.ts 的 constantRouterMap 中组装。
+ * 根容器 `/`（Layout + redirect:HOME_PATH）在 src/router/index.ts 的 constantRouterMap 中组装。
  */
 const constantRoutes: RouteRecordRaw[] = [
+  // 工作台（登录后保底可达；hidden 由菜单行负责侧栏显示——见 ensureDynamicRoutes 去重）
+  { path: HOME_PATH, name: 'home_page', component: () => import('@/views/Home/index.vue'), meta: { title: '首页', icon: 'mdi:home', hidden: true } },
   // 全屏独立布局四页一律 noTagsView（2026-11-03 页签持久化批硬化——独立页不挂 Layout
   // 本就不产生页签；显式声明让持久化恢复校验（createTagView）与建签口径同源兜底）
   { path: '/login', name: 'Login', component: () => import('@/views/Login/Login.vue'), meta: { title: '登录', hidden: true, noTagsView: true } },

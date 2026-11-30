@@ -6,7 +6,8 @@ preparePage(source)
 function setup() {
   const api = { getTaskApi: vi.fn(), RUN_STATUS: {} }
   const { page, lifecycle } = setupPage(source, {
-    '@/api/task': api, 'element-plus': {}, '@/common/auth': { usePermission: () => ({ hasPerm: () => false }) },
+    '@/api/task': api, 'element-plus': {}, 'vue-router': { useRoute: () => ({ query: {} }) },
+    '@/common/auth': { usePermission: () => ({ hasPerm: () => false }) },
     './maintenanceGuidance': guidance,
     '@/components/FilterBar/index.vue': {}, '@/components/ProTable/index.vue': {}, '@/components/CronBuilder/index.vue': {},
   })

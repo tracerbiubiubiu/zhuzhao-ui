@@ -27,7 +27,8 @@
  */
 import { apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
-import { computed, onDeactivated, onScopeDispose, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, onScopeDispose, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import FilterBar from '@/components/FilterBar/index.vue'
 import { useAutoFilterRun, useTableFit } from '@vea/hooks'
 import { usePermission } from '@/common/auth'
@@ -101,7 +102,18 @@ onUnmounted(() => {
 
 // ─── Tab1 运行记录（offset+total——ProTable）───
 const runsTableRef = ref<InstanceType<typeof ProTable>>()
-const runsSearch = reactive({ seq: '', request_id: '', action: '', status: '', mine: false })
+const route = useRoute()
+// 深链 /tasks?mine=1（首页「我提交的任务」入口）预置只看筛选；re-activate 时同口径重放
+const runsSearch = reactive({ seq: '', request_id: '', action: '', status: '', mine: route.query.mine === '1' })
+let openedRuns = false
+onActivated(() => {
+  if (openedRuns && route.path === '/tasks' && route.query.mine === '1') {
+    activeTab.value = 'runs'
+    Object.assign(runsSearch, { seq: '', request_id: '', action: '', status: '', mine: true })
+    void nextTick(() => runsTableRef.value?.refresh({ resetPage: true }))
+  }
+  openedRuns = true
+})
 
 function fetchRuns(params: { page: number; page_size: number }) {
   return listRunsApi({

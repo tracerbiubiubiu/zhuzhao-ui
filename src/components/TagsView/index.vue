@@ -7,6 +7,7 @@
   import { appConfig } from '@/config/app'
   import ContextMenu from '@/components/ContextMenu/index.vue'
   import type { ContextMenuSchema } from '@/components/ContextMenu/types'
+  import { HOME_PATH } from '@/router/routes'
   import { usePermissionStore } from '@/store/modules/permission'
   import { createTagView, useTagsViewStore, type TagView } from '@/store/modules/tagsView'
   import { filterAffixTags } from './helper'
@@ -25,10 +26,6 @@
   const activeTag = computed(() =>
     visitedViews.value.find((view) => view.path === currentRoute.value.path)
   )
-  const defaultPath = computed(
-    () => permissionStore.addRouters.find((route) => !route.meta?.hidden)?.path ?? '/'
-  )
-
   const isActive = (view: TagView) => view.path === currentRoute.value.path
 
   const moveActiveIntoView = async () => {
@@ -57,7 +54,7 @@
     }
   }
 
-  const navigateTo = (view?: TagView) => push(view?.fullPath || defaultPath.value)
+  const navigateTo = (view?: TagView) => push(view?.fullPath || HOME_PATH)
 
   const closeTag = async (view: TagView) => {
     if (view.affix) return
@@ -85,7 +82,8 @@
 
   const closeAllTags = async () => {
     tagsViewStore.removeAllViews()
-    await navigateTo(visitedViews.value.at(-1))
+    // 关闭全部页签后统一回工作台（HOME_PATH 常驻可达，不再依赖剩余页签）
+    await navigateTo()
   }
 
   const keepCurrentRouteVisible = async (fallback: TagView) => {
