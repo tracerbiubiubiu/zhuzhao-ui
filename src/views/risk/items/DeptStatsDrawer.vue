@@ -204,12 +204,16 @@ function openObject(id: string) {
               <template v-for="measure in currentMeasures" #[measure.prop]="{ row }">
                 <el-button
                   v-if="readyStats?.as_of && row[measure.prop] > 0" link type="primary"
+                  :key="measure.prop + '-link'"
                   :data-testid="'dept-detail-' + measure.prop"
                   :aria-label="measure.label + '明细，' + row[measure.prop] + ' 条'"
                   @click="openDetails(measure.detail, row, measure.label)"
                 >{{ row[measure.prop] }}</el-button>
-                <span v-else>{{ row[measure.prop] ?? '—' }}</span>
-                <small v-if="measure.prop === 'overdue_open_risks' && row.open_risks_without_deadline" class="dept-missing-deadline">
+                <span v-else :key="measure.prop + '-value'">{{ row[measure.prop] ?? '—' }}</span>
+                <small
+                  v-if="measure.prop === 'overdue_open_risks' && row.open_risks_without_deadline"
+                  :key="measure.prop + '-missing-deadline'" class="dept-missing-deadline"
+                >
                   缺期限 {{ row.open_risks_without_deadline }}
                 </small>
               </template>
@@ -232,11 +236,12 @@ function openObject(id: string) {
               <template v-for="measure in historyMeasures" #[measure.prop]="{ row }">
                 <el-button
                   v-if="readyStats?.as_of && row[measure.prop] > 0" link type="primary"
+                  :key="measure.prop + '-link'"
                   :data-testid="'dept-detail-' + measure.prop"
                   :aria-label="measure.label + '明细，' + row[measure.prop] + ' 条'"
                   @click="openDetails(measure.detail, row, measure.label)"
                 >{{ row[measure.prop] }}</el-button>
-                <span v-else>{{ row[measure.prop] }}</span>
+                <span v-else :key="measure.prop + '-value'">{{ row[measure.prop] }}</span>
               </template>
             </ProTable>
           </template>
