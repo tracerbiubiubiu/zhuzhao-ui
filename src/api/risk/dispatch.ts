@@ -1,4 +1,5 @@
 import request from '@vea/request'
+import type { paths } from '@/api/__generated__/schema'
 import type { RiskPostBody } from './contracts'
 
 export interface DispatchPlanInput {
@@ -180,4 +181,162 @@ export async function getDispatchOperation(operationId: string): Promise<Dispatc
     _silentError: true,
   }) as unknown as DispatchResultWire
   return normalizeDispatchResult(data, operationId)
+}
+
+/** ─── 部门派单统计（GET /risk-items/dispatch-statistics，第 20 项 D13-M）───
+ * wire 契约来自冻结源码 internal/service/riskdispatch/dept_stats.go：
+ * int64 恒为十进制字符串；dept_id=0 表示未归属（现势无主部门/主体软删，或派单时
+ * 未归属）；owner_name 软删主体为空串（冻结行不消失）。行集由服务端按当前主体
+ * 工单可见性过滤后聚合，前端逐行显示——不重分桶、不合并 0/null 同投影键、不做
+ * 客户端权限过滤替代服务端双重授权。 */
+
+export interface DeptTodoStatRow {
+  /** 责任人现主部门（0 = 未归属） */
+  dept_id: string
+  dept_name: string
+  /** 在办工单数（同票计一次） */
+  open_tickets: number
+  /** 组内 distinct 风险条目数（资产/项口径，不是设备计数） */
+  open_risks: number
+  overdue_open_risks?: number
+  open_risks_without_deadline?: number
+}
+
+export interface DeptHistoryStatRow {
+  /** 派单成功时冻结的责任人 */
+  owner_user_id: string
+  /** 软删主体为空串（冻结行不消失） */
+  owner_name: string
+  /** owner_org_at_dispatch（0 = 派单时未归属） */
+  dept_id: string
+  dept_name: string
+  dept_unrecorded?: boolean
+  /** 派单成功组数 */
+  dispatches: number
+  /** 涉及工单数（组票 1:1，同票单口径计一次） */
+  tickets: number
+  /** 涉及风险关联数（重提重链不双计） */
+  risks: number
+}
+
+export interface DispatchDeptStats {
+  as_of?: string
+  current: DeptTodoStatRow[]
+  history: DeptHistoryStatRow[]
+}
+
+const deptStatsPath = '/api/v1/risk-items/dispatch-statistics'
+type DeptStatsOperation = paths[typeof deptStatsPath]['get']
+type DeptStatsWire = NonNullable<DeptStatsOperation['responses'][200]['content']['application/json']['data']>
+type DeptStatsQuery = NonNullable<DeptStatsOperation['parameters']['query']>
+
+export type DeptStatsDetailKind = NonNullable<DeptStatsQuery['detail']>
+export type DeptStatsDetailQuery = DeptStatsQuery & {
+  detail: DeptStatsDetailKind
+  dept_id: string
+  page: number
+  page_size: number
+}
+
+export type DeptStatsDetailPage = Required<NonNullable<DeptStatsWire['detail']>> & {
+  list: { id: string, title: string }[]
+}
+
+function isStatObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function statIncomplete(): Error {
+  return new Error('部门统计响应不完整，请重新核对')
+}
+
+/** 与 assertDecimalInt64 同一规则（十进制字符串、允许 0、int64 上界），文案统一为
+ * 统计响应不完整——服务端 int64 恒为字符串（dept_stats.go json tag `,string`）。 */
+function assertStatId(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !/^(0|[1-9]\d*)$/.test(value)
+    || BigInt(value) > 9223372036854775807n) {
+    throw statIncomplete()
+  }
+}
+
+function assertStatCount(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw statIncomplete()
+  return value
+}
+
+function assertStatString(value: unknown): string {
+  if (typeof value !== 'string') throw statIncomplete()
+  return value
+}
+
+/** Core 固定契约：服务端以非 nil 数组返回（dept_stats.go `out := []Row{}`）。
+ * 缺键/null/非数组属形状漂移，必须可感知拒绝而非伪空表。 */
+function assertStatArray(value: unknown): unknown[] {
+  if (!Array.isArray(value)) throw statIncomplete()
+  return value
+}
+
+function toDeptTodoRow(value: unknown): DeptTodoStatRow {
+  if (!isStatObject(value)) throw statIncomplete()
+  assertStatId(value.dept_id)
+  const deptName = assertStatString(value.dept_name)
+  return {
+    dept_id: value.dept_id, dept_name: deptName,
+    open_tickets: assertStatCount(value.open_tickets), open_risks: assertStatCount(value.open_risks),
+    ...(value.overdue_open_risks === undefined && value.open_risks_without_deadline === undefined ? {} : {
+      overdue_open_risks: assertStatCount(value.overdue_open_risks),
+      open_risks_without_deadline: assertStatCount(value.open_risks_without_deadline),
+    }),
+  }
+}
+
+function toDeptHistoryRow(value: unknown): DeptHistoryStatRow {
+  if (!isStatObject(value)) throw statIncomplete()
+  assertStatId(value.owner_user_id)
+  const ownerName = assertStatString(value.owner_name)
+  assertStatId(value.dept_id)
+  const deptName = assertStatString(value.dept_name)
+  const unrecorded = value.dept_unrecorded
+  if (unrecorded !== undefined && (typeof unrecorded !== 'boolean' || (unrecorded && value.dept_id !== '0'))) {
+    throw statIncomplete()
+  }
+  return {
+    ...(unrecorded === undefined ? {} : { dept_unrecorded: unrecorded }),
+    owner_user_id: value.owner_user_id, owner_name: ownerName, dept_id: value.dept_id, dept_name: deptName,
+    dispatches: assertStatCount(value.dispatches), tickets: assertStatCount(value.tickets), risks: assertStatCount(value.risks),
+  }
+}
+
+/** 读取部门派单统计：行级授权与聚合全在服务端（stats 路由策略 + 工单可见性谓词
+ * fail-closed），浏览器侧只证明 UI 处理与请求上下文，不做任何客户端权限过滤。 */
+export async function getDispatchStatisticsApi(signal?: AbortSignal): Promise<DispatchDeptStats> {
+  const data = await request.get(deptStatsPath, {
+    _silentError: true, signal,
+  }) as unknown as DeptStatsWire
+  if (data.as_of !== undefined && (typeof data.as_of !== 'string' || !Number.isFinite(Date.parse(data.as_of)))) {
+    throw statIncomplete()
+  }
+  return {
+    ...(data.as_of === undefined ? {} : { as_of: data.as_of }),
+    current: assertStatArray(data.current).map(toDeptTodoRow),
+    history: assertStatArray(data.history).map(toDeptHistoryRow),
+  }
+}
+
+
+export async function getDispatchStatisticsDetailApi(query: DeptStatsDetailQuery, signal?: AbortSignal): Promise<DeptStatsDetailPage> {
+  const data = await request.get(deptStatsPath, {
+    params: query, _silentError: true, signal,
+  }) as unknown as DeptStatsWire
+  const page = data.detail
+  if (!page || page.page !== query.page || page.page_size !== query.page_size) throw statIncomplete()
+  const total = assertStatCount(page.total)
+  const list = assertStatArray(page.list).map((item) => {
+    if (!isStatObject(item)) throw statIncomplete()
+    assertStatId(item.id)
+    if (item.id === '0') throw statIncomplete()
+    return { id: item.id, title: assertStatString(item.title) }
+  })
+  if (list.length > query.page_size || list.length > total) throw statIncomplete()
+  return { list, total, page: page.page, page_size: page.page_size }
 }

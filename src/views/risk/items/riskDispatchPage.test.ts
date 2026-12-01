@@ -51,6 +51,7 @@ function setup(buttonCodes = ['risk:manage']) {
     'vue-router': { useRouter: () => ({ push }) },
     '@/components/ProTable/index.vue': ProTable,
     './DispatchDialog.vue': DispatchDialog,
+    './DeptStatsDrawer.vue': { name: 'DeptStatsDrawer' },
     '@/common/auth': { usePermission: () => ({
       hasPerm: (code: string) => codes.value.includes(code),
       hasRoute: (path: string) => routes.value.includes(path),

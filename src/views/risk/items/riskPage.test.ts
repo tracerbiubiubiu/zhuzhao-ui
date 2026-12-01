@@ -142,6 +142,8 @@ interface Harness {
     dispatchInput: Ref
     selectDispatchRisk: (row: RiskViewDto, checked: unknown) => void
     openDispatch: () => void
+    deptStatsVisible: Ref<boolean>
+    openDeptStats: () => void
     createSession: Ref
     assessSession: Ref
     verifyNote: Ref
@@ -179,6 +181,7 @@ function setup(buttonCodes: string[], options: { reader?: RiskReader, writer?: R
     'vue-router': { useRouter: () => ({ push: vi.fn() }) },
     '@/components/ProTable/index.vue': ProTable,
     './DispatchDialog.vue': { name: 'DispatchDialog' },
+    './DeptStatsDrawer.vue': { name: 'DeptStatsDrawer' },
     '@/common/auth': {
       usePermission: () => ({
         hasPerm: (code: string) => codes.value.includes(code),
@@ -661,4 +664,27 @@ it('详情抽屉呈现 view 包裹的候选 RiskView 字段与责任待确认', 
   expect(labeled.get('责任')).toContain('责任待确认')
   expect(labeled.get('整改期限')).toBe('—')
   expect(labeled.get('说明')).toContain('合成详情')
+})
+
+it('部门派单统计入口按页面行读权呈现：只读可见、无读权消失、点击经 v-model 打开抽屉', () => {
+  const harness = setup([])
+  const entryOf = (root: VNode | VNode[]) => findNodes(root, node => node.props?.['data-testid'] === 'dept-stats-open')
+  // 只读（无 risk:manage）也可用：入口绑定页面行投影 dispatchReadAllowed
+  const toolbarNode = harness.table()!
+  const entry = entryOf(slotChildren(toolbarNode, 'toolbar'))
+  expect(entry).toHaveLength(1)
+  expect(entry[0].props!.onClick).toBe(harness.page.openDeptStats)
+  expect(harness.page.deptStatsVisible.value).toBe(false)
+  entry[0].props!.onClick()
+  expect(harness.page.deptStatsVisible.value).toBe(true)
+
+  // 抽屉以当前读权与 v-model 挂载（模板编译保留 :can-read 键形）
+  const drawer = findNodes(harness.render(), node => (node.type as { name?: string })?.name === 'DeptStatsDrawer')
+  expect(drawer).toHaveLength(1)
+  expect(drawer[0].props).toMatchObject({ modelValue: true, 'can-read': true })
+
+  // 无路由读权：入口与抽屉读权一并失效（表格连同 toolbar 不渲染，全树断言）
+  harness.routes.value = []
+  expect(findNodes(harness.render(), node => node.props?.['data-testid'] === 'dept-stats-open')).toEqual([])
+  expect(findNodes(harness.render(), node => (node.type as { name?: string })?.name === 'DeptStatsDrawer')[0].props?.['can-read']).toBe(false)
 })

@@ -21,6 +21,7 @@ import { formatDateTime } from '@/utils/datetime'
 import { riskReadAborted, useRiskReads } from './riskReads'
 import { createWriteSessions, type WritePhase } from './riskWrites'
 import DispatchDialog from './DispatchDialog.vue'
+import DeptStatsDrawer from './DeptStatsDrawer.vue'
 
 // 菜单组件路径 risk/items/index；嵌套页面行 keep-alive 名 = 菜单 code（viewNames 哨兵派生）。
 defineOptions({ name: 'risk_list' })
@@ -172,6 +173,37 @@ function openDispatchTicket(ticket: TicketReference | undefined) {
     || !isRiskId(ticket.id) || typeof ticket.ref !== 'string' || !ticket.ref.trim()) return
   void router.push(`/tickets/${ticket.id}`)
 }
+
+// ─── 部门派单统计（第 20 项 D13-M）：读入口绑定页面行投影，聚合与行级授权在服务端 ───
+const deptStatsVisible = ref(false)
+// 权限失败（终态 401/普通 403）就地反馈：抽屉真关闭后入口保留原因提示并归位焦点。
+const deptStatsDenied = ref('')
+const deptStatsEntry = ref<{ $el: HTMLElement } | null>(null)
+
+function openDeptStats() {
+  if (!dispatchReadAllowed.value) return
+  deptStatsDenied.value = ''
+  deptStatsVisible.value = true
+}
+
+function onDeptStatsDenied(message: string) {
+  deptStatsDenied.value = message
+}
+
+function openDeptStatsObject(id: string, kind: 'ticket' | 'risk') {
+  if (!dispatchReadAllowed.value || !isRiskId(id)) return
+  if (kind === 'ticket') {
+    void router.push('/tickets/' + id)
+  } else {
+    void openDetail(id)
+  }
+}
+
+watch(deptStatsVisible, visible => {
+  if (!visible && deptStatsDenied.value) {
+    void nextTick(() => deptStatsEntry.value?.$el?.focus())
+  }
+})
 
 // ─── 写会话：登记/核实/责任各占一个槽位，operation_id 在会话内保持稳定 ───
 type CreateInput = Omit<RiskCreateCommand, 'operation_id'>
@@ -557,7 +589,7 @@ onScopeDispose(clearReads)
             </el-form-item>
           </el-form>
         </template>
-        <template v-if="canDispatch || (dispatchReadAllowed && dispatchOperation)" #toolbar>
+        <template v-if="dispatchReadAllowed" #toolbar>
           <div class="risk-dispatch-tools">
             <el-form v-if="canDispatch" inline class="risk-filters" @submit.prevent>
               <el-form-item label="目标组织 ID">
@@ -572,6 +604,11 @@ onScopeDispose(clearReads)
               </el-form-item>
             </el-form>
             <el-button v-if="dispatchReadAllowed && dispatchOperation" data-testid="risk-dispatch-progress" @click="reopenDispatch">派单进度</el-button>
+            <el-button v-if="dispatchReadAllowed" ref="deptStatsEntry" data-testid="dept-stats-open" @click="openDeptStats">部门派单统计</el-button>
+            <el-alert
+              v-if="deptStatsDenied" data-testid="dept-stats-denied" class="dept-stats-denied" :title="`部门派单统计：${deptStatsDenied}`"
+              type="warning" :closable="true" show-icon @close="deptStatsDenied = ''"
+            />
           </div>
         </template>
         <template #dispatchSelect="{ row }">
@@ -629,6 +666,8 @@ onScopeDispose(clearReads)
       :can-read-tickets="dispatchReadAllowed && hasPerm('ticket:read')"
       @operation="rememberDispatchOperation" @result="receiveDispatchResult" @open-ticket="openDispatchTicket"
     />
+
+    <DeptStatsDrawer v-model="deptStatsVisible" :can-read="dispatchReadAllowed" @denied="onDeptStatsDenied" @open-object="openDeptStatsObject" />
 
     <el-drawer
       :model-value="detail.kind !== 'closed'" title="风险详情" direction="rtl"
@@ -909,5 +948,9 @@ onScopeDispose(clearReads)
 .risk-conflict-hint {
   margin: 8px 0 0;
   color: var(--el-color-warning);
+}
+.dept-stats-denied {
+  width: 100%;
+  margin-top: 8px;
 }
 </style>
