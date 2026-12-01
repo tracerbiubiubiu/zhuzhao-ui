@@ -1,9 +1,9 @@
 import { QueryClient, useQuery } from '@tanstack/vue-query'
 import * as elementPlus from 'element-plus'
-import { createRenderer, defineComponent, h, nextTick, type VNode } from 'vue'
+import { createRenderer, defineComponent, h, nextTick, reactive, type VNode } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { compareInt64Desc } from '@/utils/int64'
-import { deferred, httpError, preparePage, renderPage, setupPage } from '@/test/sfcHarness'
+import { deferred, httpError, preparePage, renderPage, setupPage, settle } from '@/test/sfcHarness'
 import source from './index.vue?raw'
 
 preparePage(source)
@@ -51,12 +51,14 @@ function setup() {
     listNotificationOptoutsApi: vi.fn().mockResolvedValue([]),
     setNotificationOptoutApi: vi.fn(),
   }
+  const user = reactive({ profile: { id: '101' } })
   const { page } = setupPage(source, {
     'element-plus': elementPlus, 'vue-router': { useRouter: () => ({}) },
     '@/api/message': api, '@/api/ticket': {}, '@/utils/int64': { compareInt64Desc },
+    '@/store/modules/user': { useUserStore: () => user },
     '@tanstack/vue-query': { useQuery: (options: any) => useQuery(options, client), useQueryClient: () => client },
   })
-  return { page, api }
+  return { page, api, user }
 }
 
 describe('消息中心非首页读取', () => {
@@ -144,6 +146,31 @@ describe('工单复核通知', () => {
     await page.loadReviewPreference()
     expect(page.reviewPreference.allOptedOut).toBe(true)
     await page.setReviewPreference(false)
+    expect(api.setNotificationOptoutApi).not.toHaveBeenCalled()
+  })
+})
+
+describe('收件箱登录会话隔离', () => {
+  it.each([true, false])('账号切换后旧账号%s结果与总数不回填新账号', async staleSuccess => {
+    const { page, api, user } = setup()
+    await vi.waitFor(() => expect(page.inboxRows.value).toEqual([{ id: 'first' }]))
+    const stale = deferred()
+    api.listNotificationsApi.mockReturnValueOnce(stale.promise)
+    page.page.current = 2
+    await vi.waitFor(() => expect(api.listNotificationsApi.mock.lastCall).toEqual([{ page: 2, page_size: 20, unread: undefined }]))
+    api.listNotificationsApi.mockResolvedValueOnce({ list: [{ id: 'first-b' }], total: 7 })
+    user.profile = { id: '102' }
+    expect(page.page.current).toBe(1)
+    expect(page.inboxTotal.value).toBeNull()
+    if (staleSuccess) stale.resolve({ list: [{ id: 'stale-a2' }], total: 99 })
+    else stale.reject(httpError(503, '通知暂不可用'))
+    await settle()
+    expect(page.inboxError.value).toBe('')
+    expect(api.listNotificationsApi.mock.lastCall).toEqual([{ page: 1, page_size: 20, unread: undefined }])
+    await vi.waitFor(() => expect(page.inboxRows.value).toEqual([{ id: 'first-b' }]))
+    expect(page.inboxTotal.value).toBe(7)
+    expect(page.inboxError.value).toBe('')
+    expect(api.markNotificationReadApi).not.toHaveBeenCalled()
     expect(api.setNotificationOptoutApi).not.toHaveBeenCalled()
   })
 })

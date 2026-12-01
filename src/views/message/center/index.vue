@@ -10,6 +10,7 @@ import { formatDateTime } from '@/utils/datetime'
 import { compareInt64Desc } from '@/utils/int64'
 import { computed, onActivated, onDeactivated, onMounted, onScopeDispose, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { useUserStore } from '@/store/modules/user'
 import {
   ElAlert, ElButton, ElCard, ElCheckbox, ElDrawer, ElEmpty, ElMessage, ElPagination, ElTabPane, ElTabs, ElTag,
 } from 'element-plus'
@@ -26,12 +27,14 @@ defineOptions({ name: 'message_center_page' })
 
 const router = useRouter()
 const queryClient = useQueryClient()
+const userStore = useUserStore()
+const actorId = computed(() => userStore.profile?.id)
 const activeTab = ref<'notifications' | 'todos'>('notifications')
 const onlyUnread = ref(false)
 const page = reactive({ current: 1, size: 20 })
 
 const inboxQuery = useQuery({
-  queryKey: computed(() => ['message', 'inbox', page.current, page.size, onlyUnread.value]),
+  queryKey: computed(() => ['message', 'inbox', actorId.value, page.current, page.size, onlyUnread.value]),
   queryFn: () => listNotificationsApi({ page: page.current, page_size: page.size, unread: onlyUnread.value || undefined }),
 })
 // 换页时 Query 暂无当前页数据，不能把未知总数传成 0 触发分页组件回到首页。
@@ -176,6 +179,14 @@ onMounted(loadReviewPreference)
 onActivated(() => { if (!reviewPreference.ready) void loadReviewPreference() })
 onDeactivated(clearDetails)
 onScopeDispose(clearDetails)
+
+// 登录会话隔离（移植旧普通 UI）：inbox 查询键含 actorId，账号切换时同步重置分页与
+// 总数、清已打开消息详情——旧账号的成功/失败/迟到结果与总数都不得回填新账号。
+watch(actorId, () => {
+  clearDetails()
+  inboxTotal.value = null
+  page.current = 1
+}, { flush: 'sync' })
 
 async function refresh() {
   await queryClient.invalidateQueries({ queryKey: ['message'] })

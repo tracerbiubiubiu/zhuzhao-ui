@@ -68,6 +68,7 @@ describe('窄范围失败与成功空态', () => {
     const queries = [inbox, todos]
     const { page } = setupPage(messageSource, {
       'element-plus': {}, 'vue-router': { useRouter: () => ({}) }, '@/api/message': {}, '@/api/ticket': {}, '@/utils/int64': { compareInt64Desc },
+      '@/store/modules/user': homeDependencies['@/store/modules/user'],
       '@tanstack/vue-query': { useQuery: () => queries.shift(), useQueryClient: () => ({}) },
     })
     inbox.data.value = { list: [{ id: 'a' }], total: 1 }
@@ -90,6 +91,7 @@ describe('窄范围失败与成功空态', () => {
     const listTicketsApi = vi.fn().mockImplementation(async ({ status }: { status: string }) => { await pending.promise; return { list: [{ id: status === 'assigned' ? '9' : '8' }], total: 1 } })
     const { page } = setupPage(messageSource, {
       'element-plus': {}, 'vue-router': { useRouter: () => ({}) }, '@/api/message': {}, '@/api/ticket': { listTicketsApi }, '@/utils/int64': { compareInt64Desc },
+      '@/store/modules/user': homeDependencies['@/store/modules/user'],
       '@tanstack/vue-query': { useQuery: (opts: unknown) => { options.push(opts); return query() }, useQueryClient: () => ({}) },
     })
     const loading = options[1].queryFn()
