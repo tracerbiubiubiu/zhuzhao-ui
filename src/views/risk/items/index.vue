@@ -1279,7 +1279,7 @@ onScopeDispose(() => {
           <el-form-item label="对端风险（从可见列表选择）">
             <div class="risk-peer-search">
               <el-input
-                v-model="peerFilters.q" data-testid="associate-peer-search" clearable placeholder="编号或标题"
+                v-model="peerFilters.q" data-testid="associate-peer-search" clearable placeholder="按风险标题搜索"
                 :disabled="associatePending" @keydown.enter="searchPeers"
               />
               <el-button data-testid="associate-peer-search-btn" :disabled="associatePending" @click="searchPeers">搜索</el-button>
