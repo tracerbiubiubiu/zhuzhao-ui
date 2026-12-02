@@ -15,7 +15,7 @@
 
     <!-- 裁剪对话框（2026-10-29 批：方形取景+拖动/滚轮缩放——Jira/GitHub/Slack 同款交互；
          GIF 动图不经此框——canvas 重绘丢动画，走原样直传） -->
-    <el-dialog v-model="cropVisible" title="裁剪头像" width="420px" :close-on-click-modal="false" @closed="destroyCropper">
+    <el-dialog v-model="cropVisible" title="裁剪头像" width="420px" :close-on-click-modal="false">
       <div class="flex justify-center">
         <img ref="cropImgRef" :src="cropSrc" class="block max-w-full" alt="裁剪预览" />
       </div>
@@ -36,68 +36,64 @@
  * 方形裁剪对话框（cropperjs，输出 512×512 JPEG 0.85）→ presign+PUT+confirm
  * → bindAvatar 回写 users.avatar → 父组件刷 profile。
  */
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, shallowRef, computed, watch, onScopeDispose } from 'vue'
 import { ElAvatar, ElUpload, ElMessage, ElDialog, ElButton } from 'element-plus'
 import type { UploadFile } from 'element-plus'
 import Cropper from 'cropperjs'
 import 'cropperjs/dist/cropper.css'
 import { uploadAndConfirm, bindAvatar } from '@/api/storage'
+import { SessionChangedError } from '@/common/auth/tokenStorage'
+import { apiErrorMessage } from '@/utils/apiError'
 import { avatarSrc } from '@/utils/avatar'
 
-const props = defineProps<{ currentAvatar?: string }>()
-const emit = defineEmits<{ avatarChanged: [url: string] }>()
+interface AvatarScope {
+  generation: number
+  attempt: number
+  isCurrent(): boolean
+  isSameAccount(): boolean
+}
+const props = defineProps<{ currentAvatar?: string; captureScope: () => AvatarScope }>()
+const emit = defineEmits<{ avatarChanged: [url: string, scope: AvatarScope] }>()
 
-const uploading = ref(false)
-const newAvatarUrl = ref('')
+const uploadScope = shallowRef<AvatarScope>()
+const uploading = computed(() => uploadScope.value?.isCurrent() === true)
 
 // currentAvatar 可能是裸 object_key（users.avatar 存储语义）——归一为代理 URL
-const avatarUrl = computed(() => newAvatarUrl.value || avatarSrc(props.currentAvatar))
+const avatarUrl = computed(() => avatarSrc(props.currentAvatar))
 
 // ─── 选文件前置：超大拦截 / 动图直传 / 静态图进裁剪 ───
 const MAX_ORIGINAL_BYTES = 20 * 1024 * 1024 // 超大原图先拒——避免整个解码进 canvas
 
-let pendingFile: File | null = null
+const cropScope = shallowRef<AvatarScope>()
 const cropVisible = ref(false)
 const cropSrc = ref('')
 const cropImgRef = ref<HTMLImageElement>()
 let cropper: Cropper | null = null
 
-function fail(e: unknown) {
-  ElMessage.error(e instanceof Error ? e.message : '上传失败')
-}
-
 async function onFileChange(uploadFile: UploadFile) {
   const file = uploadFile.raw
   if (!file) return
+  const scope = props.captureScope()
+  if (!scope.isCurrent() || uploading.value || cropVisible.value) return
   if (file.size > MAX_ORIGINAL_BYTES) {
     ElMessage.warning('图片超过 20MB，请压缩后再试')
     return
   }
   // 动图：canvas 重绘只留第一帧——保动画优先，原样直传（后端白名单含 gif，10MB 双卡点仍生效）
   if (file.type === 'image/gif') {
-    uploading.value = true
-    try {
-      ElMessage.info('GIF 动图将原样上传（不裁剪）')
-      await uploadAvatar(file)
-    } catch (e: unknown) {
-      fail(e)
-    } finally {
-      uploading.value = false
-    }
-    return
+    ElMessage.info('GIF 动图将原样上传（不裁剪）')
+    return uploadAvatar(scope, () => file)
   }
-  pendingFile = file
+  cropScope.value = scope
   cropSrc.value = URL.createObjectURL(file)
   cropVisible.value = true
 }
 
-// 对话框打开后初始化 cropper（等 img 真实加载完——未加载时初始化会量错尺寸）
-watch(cropVisible, async (open) => {
-  if (!open) return
-  await nextTick()
-  const img = cropImgRef.value
-  if (!img) return
+// 对话框按需渲染，等图片挂载并加载后再量取裁剪尺寸。
+watch([cropVisible, cropImgRef, cropScope], ([open, img, scope], _, onCleanup) => {
+  if (!open || !img || !scope?.isCurrent()) return
   const init = () => {
+    if (!scope.isCurrent() || cropScope.value !== scope) return
     cropper = new Cropper(img, {
       aspectRatio: 1,
       viewMode: 1,
@@ -107,8 +103,18 @@ watch(cropVisible, async (open) => {
     })
   }
   if (img.complete) init()
-  else img.addEventListener('load', init, { once: true })
-})
+  else {
+    img.addEventListener('load', init, { once: true })
+    onCleanup(() => img.removeEventListener('load', init))
+  }
+}, { flush: 'post' })
+watch(cropVisible, open => {
+  if (!open) destroyCropper()
+}, { flush: 'sync' })
+watch(() => cropScope.value?.isCurrent(), current => {
+  if (current === false) cropVisible.value = false
+}, { flush: 'sync' })
+onScopeDispose(destroyCropper)
 
 function destroyCropper() {
   cropper?.destroy()
@@ -117,33 +123,45 @@ function destroyCropper() {
     URL.revokeObjectURL(cropSrc.value)
     cropSrc.value = ''
   }
-  pendingFile = null
+  cropScope.value = undefined
 }
 
 async function confirmCrop() {
-  if (!cropper || !pendingFile) return
-  uploading.value = true
-  try {
-    const canvas = cropper.getCroppedCanvas({ width: 512, height: 512, imageSmoothingQuality: 'high' })
+  const scope = cropScope.value
+  const editor = cropper
+  if (!editor || !scope?.isCurrent() || uploading.value) return
+  const cropUploadScope = { ...scope, isCurrent: () => cropScope.value === scope && scope.isCurrent() }
+  return uploadAvatar(cropUploadScope, async () => {
+    const canvas = editor.getCroppedCanvas({ width: 512, height: 512, imageSmoothingQuality: 'high' })
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85))
     if (!blob) throw new Error('裁剪失败，请重试')
-    await uploadAvatar(new File([blob], 'avatar.jpg', { type: 'image/jpeg' }))
-    cropVisible.value = false
-  } catch (e: unknown) {
-    fail(e)
-  } finally {
-    uploading.value = false
-  }
+    return new File([blob], 'avatar.jpg', { type: 'image/jpeg' })
+  })
 }
 
 /** 上传主体：presign → PUT 直传 → confirm → bind 回写 → 通知父组件 */
-async function uploadAvatar(file: File) {
-  const result = await uploadAndConfirm(file, 'avatar')
-  await bindAvatar({ object_key: result.object_key })
-  // 稳定 URL = 代理端点（A.4 #5——cookie 自动带，img 可直接用）
-  newAvatarUrl.value = `/api/v1/files/${result.object_key}`
-  emit('avatarChanged', newAvatarUrl.value)
-  ElMessage.success('头像已更新')
+async function uploadAvatar(scope: AvatarScope, prepareFile: () => File | Promise<File>) {
+  // 请求拦截器异步装入凭据，锁定上传发起时的会话代次。
+  const requestConfig = { _sessionGeneration: scope.generation, _silentError: true }
+  const assertCurrent = () => { if (!scope.isCurrent()) throw new SessionChangedError() }
+  uploadScope.value = scope
+  try {
+    const file = await prepareFile()
+    const result = await uploadAndConfirm(file, 'avatar', undefined, { assertCurrent, requestConfig })
+    assertCurrent()
+    await bindAvatar({ object_key: result.object_key }, requestConfig)
+    if (!scope.isSameAccount()) return
+    // 已发出的绑定可以在离开页面后成功，确认结果仍同步到发起账号。
+    emit('avatarChanged', avatarSrc(result.object_key), scope)
+    if (scope.isCurrent()) {
+      cropVisible.value = false
+      ElMessage.success('头像已更新')
+    }
+  } catch (error: unknown) {
+    if (scope.isCurrent()) ElMessage.error(apiErrorMessage(error, error instanceof Error ? error.message : '上传失败'))
+  } finally {
+    if (uploadScope.value === scope) uploadScope.value = undefined
+  }
 }
 </script>
 

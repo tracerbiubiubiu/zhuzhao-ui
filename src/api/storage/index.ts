@@ -10,6 +10,7 @@
  */
 
 import request from '@vea/request'
+import type { AxiosRequestConfig } from 'axios'
 import type { components } from '@/api/__generated__/schema'
 
 // ─── 类型 ───
@@ -51,20 +52,20 @@ export async function presignUpload(data: {
   mime_type: string
   size_bytes: string
   ticket_id?: string
-}): Promise<PresignResponse> {
-  const res = await request.post('/api/v1/storage/presign/upload', data)
+}, ...config: [AxiosRequestConfig?]): Promise<PresignResponse> {
+  const res = await request.post('/api/v1/storage/presign/upload', data, ...config)
   return res as unknown as PresignResponse
 }
 
 /** 确认上传（POST /tickets/attachments/confirm——HEAD 实测+翻 confirmed+ticket 态落绑） */
-export async function confirmUpload(data: { object_key: string; ticket_id?: string }): Promise<ConfirmResponse> {
-  const res = await request.post('/api/v1/tickets/attachments/confirm', data)
+export async function confirmUpload(data: { object_key: string; ticket_id?: string }, ...config: [AxiosRequestConfig?]): Promise<ConfirmResponse> {
+  const res = await request.post('/api/v1/tickets/attachments/confirm', data, ...config)
   return res as unknown as ConfirmResponse
 }
 
 /** 头像回写（POST /storage/avatar/bind——本人 confirmed avatar 对象→users.avatar） */
-export async function bindAvatar(data: { object_key: string }): Promise<ConfirmResponse> {
-  const res = await request.post('/api/v1/storage/avatar/bind', data)
+export async function bindAvatar(data: { object_key: string }, ...config: [AxiosRequestConfig?]): Promise<ConfirmResponse> {
+  const res = await request.post('/api/v1/storage/avatar/bind', data, ...config)
   return res as unknown as ConfirmResponse
 }
 
@@ -97,25 +98,30 @@ export async function uploadAndConfirm(
   file: File,
   purpose: PresignPurpose,
   ticketId?: string,
+  scope?: { assertCurrent: () => void; requestConfig: AxiosRequestConfig },
 ): Promise<ConfirmResponse> {
+  const config: [AxiosRequestConfig?] = scope ? [scope.requestConfig] : []
+  scope?.assertCurrent()
   const pre = await presignUpload({
     purpose,
     file_name: file.name,
     mime_type: file.type,
     size_bytes: String(file.size),
     ...(ticketId ? { ticket_id: ticketId } : {}),
-  })
+  }, ...config)
+  scope?.assertCurrent()
   // PUT 直传（原生 fetch——不带 Authorization，签名已含 Content-Type）
   const resp = await fetch(pre.upload_url, {
     method: pre.method,
     headers: pre.headers as Record<string, string>,
     body: file,
   })
+  scope?.assertCurrent()
   if (!resp.ok) {
     throw new Error(`直传失败 HTTP ${resp.status}`)
   }
   return confirmUpload({
     object_key: pre.object_key,
     ...(ticketId ? { ticket_id: ticketId } : {}),
-  })
+  }, ...config)
 }
