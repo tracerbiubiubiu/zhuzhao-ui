@@ -5,13 +5,15 @@ import * as contracts from '@/api/risk/contracts'
 import type { RiskViewDto } from '@/api/risk/contracts'
 import * as riskReads from './riskReads'
 import * as riskWrites from './riskWrites'
+import * as riskAssociations from './riskAssociations'
+import * as tokenStorage from '@/common/auth/tokenStorage'
 import source from './index.vue?raw'
 
 preparePage(source)
 
 const components = Object.fromEntries([
   'ElAlert', 'ElButton', 'ElCard', 'ElCheckbox', 'ElDatePicker', 'ElDescriptions', 'ElDescriptionsItem', 'ElDialog',
-  'ElDrawer', 'ElEmpty', 'ElForm', 'ElFormItem', 'ElInput', 'ElOption', 'ElSelect', 'ElTag',
+  'ElDrawer', 'ElEmpty', 'ElForm', 'ElFormItem', 'ElInput', 'ElOption', 'ElPagination', 'ElSelect', 'ElTag',
 ].map(name => [name, { name }]))
 const ProTable = { name: 'ProTable' }
 const DispatchDialog = { name: 'DispatchDialog' }
@@ -56,11 +58,14 @@ function setup(buttonCodes = ['risk:manage']) {
       hasPerm: (code: string) => codes.value.includes(code),
       hasRoute: (path: string) => routes.value.includes(path),
     }) },
+    '@/common/auth/tokenStorage': tokenStorage,
     '@/api/risk/contracts': contracts,
     '@/api/risk': { riskHttpReader: reader, riskHttpWriter: {} },
+    '@/api/risk/associations': { listRiskAssociationsApi: vi.fn(), associateRisksApi: vi.fn() },
     '@/api/risk/operationKey': { newRiskOperationId: () => 'synthetic-operation' },
     './riskReads': riskReads,
     './riskWrites': riskWrites,
+    './riskAssociations': riskAssociations,
   }, props)
   const render = () => renderPage(source, page, props)
   const all = () => nodes(render())

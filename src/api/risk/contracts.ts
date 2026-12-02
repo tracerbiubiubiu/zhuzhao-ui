@@ -26,8 +26,10 @@ export type RiskRevision = string
 export type RiskLevel = 'urgent' | 'high' | 'medium' | 'low'
 export type RiskState = 'new' | 'assessed' | 'remediating' | 'pending_verify' | 'accepted' | 'closed'
 export type RiskTreatment = 'mitigate' | 'accept' | 'transfer' | 'avoid'
-/** 写命令名（RiskReceipt.command；服务端 mutation.go 恒 create|assess|assign） */
-export type RiskCommand = 'create' | 'assess' | 'assign'
+/** 写命令名（RiskReceipt.command；服务端恒 create|assess|assign|associate——
+ * associate 为疑似同一风险标记（固定 Core a3c98e47 新增）命令，仅出现在
+ * 直包回执与按原号查回面） */
+export type RiskCommand = 'create' | 'assess' | 'assign' | 'associate'
 
 /** 派单阻断标记（本轮服务端仅显式给出该值；D10 派单属第 7 项消费者） */
 export const OWNER_UNCONFIRMED = 'owner_unconfirmed'
@@ -83,13 +85,19 @@ export interface RiskDetailDto {
   source_summary: unknown
 }
 
+/** 回执 status 取值：旧三命令沿用风险状态集；associate 恒 'confirmed'
+ * （固定 Core repository/risk_association.go result_status 定值） */
+export type RiskReceiptStatus = RiskState | 'confirmed'
+
 /** durable 操作收据（risk_operations 行投影；risk_item.go RiskReceipt）。
  * risk_id/revision 为 Go omitempty：新建恒有，查回未知归属时缺省 */
 export interface RiskReceiptDto {
   operation_id: string
   command: RiskCommand
-  status: RiskState
+  status: RiskReceiptStatus
   risk_id?: RiskId
+  /** associate 回执携带的对端（服务端规范高端；旧三命令恒缺省，Go omitempty） */
+  peer_id?: RiskId
   revision?: RiskRevision
   created_at: string
   /** true=同号同参返回原收据/按原号查回，未产生新业务效果 */
@@ -210,7 +218,7 @@ function isRevision(value: unknown): value is RiskRevision {
 const RISK_LEVELS = ['urgent', 'high', 'medium', 'low'] as const
 const RISK_STATES = ['new', 'assessed', 'remediating', 'pending_verify', 'accepted', 'closed'] as const
 const RISK_TREATMENTS = ['mitigate', 'accept', 'transfer', 'avoid'] as const
-const RISK_COMMANDS = ['create', 'assess', 'assign'] as const
+const RISK_COMMANDS = ['create', 'assess', 'assign', 'associate'] as const
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -269,15 +277,26 @@ function isRiskView(value: unknown): value is RiskViewDto {
     .every(field => field !== undefined)
 }
 
+/** associate 回执实势（固定 Core repository/risk_association.go）：result_status 恒
+ * 'confirmed'，规范两端 result_risk_id（低端）/association_peer_id（高端）都必带；
+ * revision 不涉及（恒缺省）。 */
+const ASSOCIATE_RECEIPT_STATUS = 'confirmed'
+
 function isRiskReceipt(value: unknown): value is RiskReceiptDto {
   if (!isObject(value) || !isNonEmpty(value.operation_id) || !isCommand(value.command)
-    || !isState(value.status) || !isNonEmpty(value.created_at) || typeof value.replayed !== 'boolean') {
+    || !isNonEmpty(value.created_at) || typeof value.replayed !== 'boolean') {
     return false
   }
+  if (value.command === 'associate') {
+    return value.status === ASSOCIATE_RECEIPT_STATUS && isRiskId(value.risk_id) && isRiskId(value.peer_id)
+  }
+  // 旧三命令保持原校验：状态按风险状态集；peer_id 只属 associate 回执（出现即形状漂移）
+  if (!isState(value.status)) return false
   // Go omitempty：缺省=未知归属；出现（或 null）则必须是十进制字符串
   const idOk = value.risk_id === undefined || value.risk_id === null || isRiskId(value.risk_id)
   const revisionOk = value.revision === undefined || value.revision === null || isRevision(value.revision)
-  return idOk && revisionOk
+  const peerOk = value.peer_id === undefined || value.peer_id === null
+  return idOk && revisionOk && peerOk
 }
 
 /** 列表分页校验（HTTP 边界与读取端口共用；超出末页=items 空而 total>0 的合法形态） */
@@ -293,6 +312,53 @@ export function toRiskPage(value: unknown): RiskPageDto {
 export function toRiskTablePage(value: unknown): { list: RiskViewDto[]; total: number } {
   const page = toRiskPage(value)
   return { list: page.items, total: page.total }
+}
+
+// ─── 疑似同一风险（固定 Core a3c98e47 risk_association.go 实势） ───
+
+/** 对端行（RiskAssociationPeer；id 为十进制字符串 int64） */
+export interface RiskAssociationPeerDto {
+  id: RiskId
+  human_key: string
+  title: string
+}
+
+/** 关联列表 data 实势（RiskAssociationList）：total 为服务端可见总数 */
+export interface RiskAssociationListDto {
+  items: RiskAssociationPeerDto[]
+  total: number
+  page: number
+  page_size: number
+}
+
+/** 写命令体（POST /risk-items/associate；两端顺序无关，服务端按规范化 (low,high) 记录）。
+ * 固定 Core 未上 main，__generated__/schema 暂无该路径——本地契约手写，Core 合入后
+ * 再经 pnpm codegen 补 RiskPostBody satisfies 校验（不改共享生成工具、不整仓刷新） */
+export interface RiskAssociateCommand {
+  operation_id: string
+  id: RiskId
+  peer_id: RiskId
+}
+
+function isAssociationPeer(value: unknown): value is RiskAssociationPeerDto {
+  return isObject(value) && isRiskId(value.id)
+    && typeof value.human_key === 'string' && typeof value.title === 'string'
+}
+
+function isSafeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value)
+}
+
+/** 关联列表校验（HTTP 边界与读取适配共用）：page/page_size 与请求回显绑定；
+ * total 为服务端可见总数（超出末页=items 空而 total>0 的合法形态） */
+export function validateAssociations(value: unknown, page: number, pageSize: number): RiskAssociationListDto {
+  if (!isObject(value) || !Array.isArray(value.items) || !value.items.every(isAssociationPeer)
+    || !isSafeCount(value.total) || value.total < 0 || value.total < value.items.length
+    || !isSafeCount(page) || page < 1 || !isSafeCount(pageSize) || pageSize < 1
+    || value.page !== page || value.page_size !== pageSize) {
+    throw new Error('关联列表数据格式异常')
+  }
+  return { items: value.items, total: value.total, page: value.page, page_size: value.page_size }
 }
 
 export function validateRiskDetail(value: unknown, id: RiskId): RiskDetailDto {
@@ -329,6 +395,17 @@ export function riskReceiptMatches(receipt: RiskReceiptDto, operationId: string,
   return receipt.operation_id === operationId && receipt.command === command
 }
 
+/** associate 回执两端配对：固定 Core 按规范化 (low,high) 返回，请求顺序相反的
+ * 回执同样合法；字符串逐字比较（不转数值），同号同命令但两端不配对即误配 */
+export function riskReceiptMatchesAssociate(
+  receipt: RiskReceiptDto, operationId: string, ends: Pick<RiskAssociateCommand, 'id' | 'peer_id'>,
+): boolean {
+  if (receipt.operation_id !== operationId || receipt.command !== 'associate') return false
+  if (!isRiskId(receipt.risk_id) || !isRiskId(receipt.peer_id)) return false
+  return (receipt.risk_id === ends.id && receipt.peer_id === ends.peer_id)
+    || (receipt.risk_id === ends.peer_id && receipt.peer_id === ends.id)
+}
+
 function validateMutationEnvelope(value: unknown, operationId: string, message: string):
   { risk: RiskRefDto; receipt_ref: RiskReceiptDto } {
   if (!isObject(value) || !isRiskRef(value.risk) || !isRiskReceipt(value.receipt_ref)
@@ -362,6 +439,19 @@ export function validateAssignResult(value: unknown, operationId: string): RiskM
   const base = validateMutationEnvelope(value, operationId, '责任确认回执数据格式异常')
   if (base.receipt_ref.command !== 'assign') throw new Error('责任确认回执数据格式异常')
   return base
+}
+
+/** 关联回执（POST /risk-items/associate）：data 直包 RiskReceipt（无 Mutation 信封），
+ * 同号绑定、命令恒 associate；提供 input 时进一步绑定无序两端（服务端规范化顺序相反
+ * 同认，异对端即误配拒绝）——回执两端勿假设等于当前请求端 */
+export function validateAssociateResult(value: unknown, operationId: string, input?: RiskAssociateCommand): RiskReceiptDto {
+  if (!isRiskReceipt(value) || value.command !== 'associate' || value.operation_id !== operationId) {
+    throw new Error('关联回执数据格式异常')
+  }
+  if (input && !riskReceiptMatchesAssociate(value, operationId, input)) {
+    throw new Error('关联回执数据格式异常')
+  }
+  return value
 }
 
 type RegistrationErrors = Partial<

@@ -3,23 +3,27 @@ import { computed, nextTick, onActivated, onDeactivated, onMounted, onScopeDispo
 import { useRouter } from 'vue-router'
 import {
   ElAlert, ElButton, ElCard, ElCheckbox, ElDatePicker, ElDescriptions, ElDescriptionsItem, ElDialog,
-  ElDrawer, ElEmpty, ElForm, ElFormItem, ElInput, ElOption, ElSelect, ElTag,
+  ElDrawer, ElEmpty, ElForm, ElFormItem, ElInput, ElOption, ElPagination, ElSelect, ElTag,
 } from 'element-plus'
 import ProTable from '@/components/ProTable/index.vue'
 import type { ProTableColumn, ProTableFetcherParams } from '@/components/ProTable/types'
 import { usePermission } from '@/common/auth'
+import { onSessionGenerationChange, getSessionGeneration } from '@/common/auth/tokenStorage'
 import {
-  isRiskId, ownerUnconfirmed, riskListParams, riskReceiptMatches, validateRiskRegistration,
-  type RiskAssignCommand, type RiskAssessCommand, type RiskCommand, type RiskCreateCommand,
-  type RiskFilters, type RiskId, type RiskLevel, type RiskReader, type RiskRegistrationDraft,
-  type RiskState, type RiskTreatment, type RiskViewDto, type RiskWriter,
+  isRiskId, ownerUnconfirmed, riskListParams, riskReceiptMatches, riskReceiptMatchesAssociate,
+  validateRiskRegistration,
+  type RiskAssignCommand, type RiskAssessCommand, type RiskAssociateCommand, type RiskCommand,
+  type RiskCreateCommand, type RiskFilters, type RiskId, type RiskLevel, type RiskReader,
+  type RiskRegistrationDraft, type RiskState, type RiskTreatment, type RiskViewDto, type RiskWriter,
 } from '@/api/risk/contracts'
 import { riskHttpReader, riskHttpWriter } from '@/api/risk'
+import { associateRisksApi, listRiskAssociationsApi } from '@/api/risk/associations'
 import type { DispatchInput, DispatchPlanInput, DispatchResult, TicketReference } from '@/api/risk/dispatch'
 import { newRiskOperationId } from '@/api/risk/operationKey'
 import { formatDateTime } from '@/utils/datetime'
 import { riskReadAborted, useRiskReads } from './riskReads'
 import { createWriteSessions, type WritePhase } from './riskWrites'
+import { boundarySafeError, useRiskAssociationReads } from './riskAssociations'
 import DispatchDialog from './DispatchDialog.vue'
 import DeptStatsDrawer from './DeptStatsDrawer.vue'
 
@@ -520,6 +524,316 @@ function verifyAssign(): Promise<void> | undefined {
   })
 }
 
+// ─── 疑似同一风险（详情抽屉读/写切片；两端资格、跨来源与规范化
+// 均由服务端裁决——前端不自建状态门槛，只沿本页既有 canRegister 写入口资格） ───
+type AssociateInput = Omit<RiskAssociateCommand, 'operation_id'>
+interface AssociateTarget extends ActionTarget {
+  title: string
+}
+const ASSOCIATION_PAGE_SIZE = 20
+const PEER_PAGE_SIZE = 20
+const associateWrites = createWriteSessions<AssociateInput, unknown>({
+  newId: newRiskOperationId,
+  run: async (input, operationId) => {
+    try {
+      return await associateRisksApi({ ...input, operation_id: operationId })
+    } catch (error) {
+      // B1 边界：写面 403/404 以安全通用文案反馈，不透传服务端细节
+      throw boundarySafeError(error)
+    }
+  },
+})
+// 作用域代际键：会话键含会话代次与锚点作用域代次。作用域终止（锚点离开、
+// 读拒绝、显式放弃、权限撤销、账号代际切换）即推进代次并丢弃原条目——旧
+// 提交完成时的 sessions.delete 落在旧键上，不再删除新作用域同 ID 会话；
+// 同账号同作用域普通关开（不终止）仍可找回原号。
+const associateEpochs = new Map<RiskId, number>()
+const associateScopeKeys = new Set<string>()
+function associateKeyOf(id: RiskId): string {
+  return `associate:${getSessionGeneration()}:${associateEpochs.get(id) ?? 0}:${id}`
+}
+function associateScopeKey(id: RiskId): string {
+  // 首发即登记作用域代次：仅撤写权（endAllAssociateScopes）也能推进该锚代次，
+  // 未曾终止过的锚不会与撤销后新作用域共用同键
+  if (!associateEpochs.has(id)) associateEpochs.set(id, 0)
+  const key = associateKeyOf(id)
+  associateScopeKeys.add(key)
+  return key
+}
+function terminateAssociateScope(id: RiskId) {
+  associateWrites.discard(associateKeyOf(id))
+  associateScopeKeys.delete(associateKeyOf(id))
+  associateEpochs.set(id, (associateEpochs.get(id) ?? 0) + 1)
+}
+/** 账号代际切换：键命名空间随代次整体更替，旧条目按原键丢弃 */
+function discardAssociateScope() {
+  for (const key of associateScopeKeys) associateWrites.discard(key)
+  associateScopeKeys.clear()
+  associateEpochs.clear()
+}
+/** 权限撤销：同代内推进已知锚代次，旧完成不得进入恢复后的范围 */
+function endAllAssociateScopes() {
+  for (const key of associateScopeKeys) associateWrites.discard(key)
+  associateScopeKeys.clear()
+  for (const [id, epoch] of associateEpochs) associateEpochs.set(id, epoch + 1)
+}
+const associateVisible = ref(false)
+const associateTarget = ref<AssociateTarget | null>(null)
+const associateSession = computed(() => (writeVersion.value,
+  associateTarget.value ? associateWrites.session(associateKeyOf(associateTarget.value.id)) : undefined))
+const associatePending = computed(() => associateSession.value?.phase === 'pending')
+// B1 私有核查 busy/note：不与登记/核实/责任的共用 verifying/verifyNote 互通；
+// 序号守卫使旧核查的 finally 不清新核查的 busy。
+const associateVerifying = ref(false)
+const associateVerifyNote = ref('')
+let associateVerifySeq = 0
+
+// 关联列表读取：锚点=当前成功详情；服务端可见总数与分页照显，读拒绝先清可见面。
+const associationPage = ref(1)
+const associationReads = useRiskAssociationReads(() => {
+  const id = detail.value.kind === 'ready' ? detail.value.id : undefined
+  if (!id || !reader.value) return undefined
+  return signal => listRiskAssociationsApi(id, { page: associationPage.value, page_size: ASSOCIATION_PAGE_SIZE }, signal)
+})
+const associationState = computed(() => associationReads.state.value)
+const associationData = computed(() =>
+  associationState.value.kind === 'ready' ? associationState.value.data : null)
+// 关联写入口只在读面成功（ready/empty）后可用；读拒绝不渲染伪关联入口。
+const associationEntryVisible = computed(() =>
+  associationState.value.kind === 'ready' || associationState.value.kind === 'empty')
+
+function associationFetch(): Promise<void> {
+  if (detail.value.kind !== 'ready') return Promise.resolve()
+  return associationReads.fetch()
+}
+
+/** 成功或核查确认后从正式关联列表回读；不本地幻写、不按回执推断对端 */
+function reloadAssociations() {
+  associationPage.value = 1
+  void associationFetch()
+}
+
+function changeAssociationPage(page: number) {
+  if (page === associationPage.value) return Promise.resolve()
+  associationPage.value = page
+  return associationFetch()
+}
+
+function retryAssociations() {
+  return associationFetch()
+}
+
+/** 从任一端打开/查看可见对端：对端行来自服务端可见集，点击即走正式详情端点 */
+function openPeer(id: RiskId) {
+  if (!reader.value || !isRiskId(id)) return
+  if (detail.value.kind !== 'ready' || detail.value.id === id) return
+  void openDetail(id)
+}
+
+// 详情切换/关闭即随锚点迁移：被离开锚点的 B1 作用域终止（旧回调不得进入
+// 回到该锚后的新实例）；对话框与选择随锚点生命周期关闭；ready 拉取本锚
+// 分页，其余一律取消在途并清旧对端。
+watch(detail, (current, previous) => {
+  const leftAnchor = previous?.kind === 'ready' ? previous.id : undefined
+  if (leftAnchor !== undefined) terminateAssociateScope(leftAnchor)
+  closeAssociate()
+  if (current.kind === 'ready') {
+    associationPage.value = 1
+    void associationFetch()
+  } else {
+    associationReads.clear()
+  }
+}, { flush: 'sync' })
+
+// 对端选择只来自 listRiskItemsApi（正式列表端点）当前成功读面；不手输猜测隐藏对象。
+const selectedPeer = ref<AssociateTarget | null>(null)
+const peerFilters = ref({ q: '' })
+const peerPage = ref(1)
+const peerRows = ref<RiskViewDto[]>([])
+const peerTotal = ref(0)
+const { list: peerListState, fetchList: peerFetchList, clearList: peerClearList } = useRiskReads(() => reader.value)
+
+function resetPeerPicker() {
+  peerPage.value = 1
+  peerFilters.value = { q: '' }
+  selectedPeer.value = null
+  peerRows.value = []
+  peerTotal.value = 0
+}
+
+async function loadPeers(): Promise<void> {
+  const targetInstance = associateTarget.value
+  if (!targetInstance) return
+  try {
+    const data = await peerFetchList(riskListParams(
+      { page: peerPage.value, page_size: PEER_PAGE_SIZE }, { q: peerFilters.value.q, level: '' },
+    ))
+    // 候选只收发起时的对话框实例（target 引用同一实例）、且现框可见有读权：
+    // 同锚关开后的旧实例回包不覆盖新框（在途守卫之外的兜底）
+    if (associateTarget.value !== targetInstance || !associateVisible.value || !reader.value) return
+    // 锚点自身不入候选（自关联服务端亦拒绝）；仅保留当前成功读面行
+    peerRows.value = data.list.filter(row => row.risk.id !== targetInstance.id)
+    peerTotal.value = data.total
+  } catch (error) {
+    // peerListState 已记录错误/取消（过期回包被在途守卫拦下，不进候选）；
+    // 此处只消化再抛避免未处理 rejection，并把 B1 边界 403/404 归为安全通用文案。
+    if (peerListState.value.kind === 'error') {
+      const status = (error as { response?: { status?: number } } | null)?.response?.status
+      if (status === 403) peerListState.value = { ...peerListState.value, message: '无权查看，请联系管理员' }
+      if (status === 404) peerListState.value = { ...peerListState.value, message: '当前可见结果不可用，请重试' }
+    }
+  }
+}
+
+function searchPeers() {
+  peerPage.value = 1
+  selectedPeer.value = null
+  return loadPeers()
+}
+
+function changePeerPage(page: number) {
+  if (page === peerPage.value) return Promise.resolve()
+  peerPage.value = page
+  selectedPeer.value = null
+  return loadPeers()
+}
+
+function selectPeer(row: RiskViewDto) {
+  if (associatePending.value || associateSession.value?.phase === 'unknown') return
+  const anchor = associateTarget.value
+  if (!anchor || row.risk.id === anchor.id) return
+  const current = peerRows.value.find(item => item.risk.id === row.risk.id)
+  if (!current) return
+  selectedPeer.value = {
+    id: current.risk.id, human_key: current.risk.human_key,
+    revision: current.risk.revision, title: current.title,
+  }
+}
+
+function openAssociate() {
+  if (!canRegister.value) return
+  if (detail.value.kind !== 'ready') return
+  const view = detail.value.record.view
+  associateTarget.value = {
+    id: view.risk.id, human_key: view.risk.human_key, revision: view.risk.revision, title: view.title,
+  }
+  resetPeerPicker()
+  associateVerifyNote.value = ''
+  associateVisible.value = true
+  void loadPeers()
+}
+
+function closeAssociate() {
+  associateVisible.value = false
+  associateTarget.value = null
+  peerClearList()
+  resetPeerPicker()
+  // B1 私有核查 busy/note 随实例收口（不触碰其它风险命令的共用提示）
+  associateVerifySeq++
+  associateVerifying.value = false
+  associateVerifyNote.value = ''
+}
+
+function buildAssociateInput(): AssociateInput | null {
+  const anchor = associateTarget.value
+  const peer = selectedPeer.value
+  if (!anchor || !peer || !isRiskId(peer.id) || peer.id === anchor.id) return null
+  return { id: anchor.id, peer_id: peer.id }
+}
+
+async function submitAssociate() {
+  const current = associateSession.value
+  const input = current?.phase === 'unknown' ? current.input : buildAssociateInput()
+  if (!input || !writer.value || associatePending.value) return
+  // 捕获本次操作的作用域（锚点+作用域代次+会话代次）：await 之后只有仍属本
+  // 作用域的完成才允许关闭对话框或回读，旧操作不得作用于新作用域。
+  const generation = getSessionGeneration()
+  const epoch = associateEpochs.get(input.id) ?? 0
+  const key = associateScopeKey(input.id)
+  const pending = associateWrites.submit(key, input)
+  writeVersion.value++
+  const outcome = await pending
+  writeVersion.value++
+  const stillOurs = () => getSessionGeneration() === generation
+    && (associateEpochs.get(input.id) ?? 0) === epoch
+    && associateTarget.value?.id === input.id && associateVisible.value
+  if (outcome.kind === 'done') {
+    if (stillOurs()) closeAssociate()
+    // 成功回读只属本次操作的锚点现势；作用域已终止则交由该锚下次正常读面取数
+    if (detail.value.kind === 'ready' && detail.value.id === input.id
+      && getSessionGeneration() === generation
+      && (associateEpochs.get(input.id) ?? 0) === epoch) {
+      reloadAssociations()
+    }
+  }
+}
+
+/** B1 本地只读核查（同号同命令且无序两端配对；404 无回执保持待核查）。
+ * 与共用 verifyMutation 及其 verifying/verifyNote 分离：after-await 全程按
+ * 作用域代次守卫，旧核查不得关闭新对话框、回读新锚点、改写新核查 busy 或
+ * 其它风险命令的提示。 */
+function verifyAssociate(): Promise<void> | undefined {
+  const target = associateTarget.value
+  const session = associateSession.value
+  if (!target || !session || session.phase !== 'unknown' || associateVerifying.value || !reader.value) return
+  const { operationId, input } = session
+  const generation = getSessionGeneration()
+  const epoch = associateEpochs.get(target.id) ?? 0
+  const seq = ++associateVerifySeq
+  // 核查序号兼作弹框实例守卫：普通关开（seq 推进）后，旧核查回调即使同锚
+  // 同代次同授权也不得作用于重开后的新框
+  const stillOurs = () => associateVerifySeq === seq
+    && getSessionGeneration() === generation
+    && (associateEpochs.get(target.id) ?? 0) === epoch
+    && associateTarget.value?.id === target.id && associateVisible.value
+  associateVerifying.value = true
+  associateVerifyNote.value = ''
+  return reader.value.operation(operationId).then(receipt => {
+    if (!stillOurs()) return
+    if (!riskReceiptMatchesAssociate(receipt, operationId, input)) {
+      associateVerifyNote.value = '核查回执与本次操作不一致，请勿重做；可再次核查、原号重投或放弃此次提交'
+      return
+    }
+    associateWrites.confirm(associateKeyOf(target.id))
+    writeVersion.value++
+    closeAssociate()
+    reloadAssociations()
+  }).catch(error => {
+    if (!stillOurs()) return
+    const status = (error as { response?: { status?: number } } | null)?.response?.status
+    associateVerifyNote.value = status === 404
+      ? '服务端暂无该操作号收据，保持待核查；可稍后再次核查、原号重投或放弃此次提交'
+      : '核查请求失败，请稍后再次核查'
+  }).finally(() => {
+    // 只释放仍属本次核查的 busy；作用域已终止时 busy 已随实例收口释放
+    if (associateVerifySeq === seq) associateVerifying.value = false
+  })
+}
+
+function discardAssociate() {
+  if (!associateTarget.value) return
+  terminateAssociateScope(associateTarget.value.id)
+  writeVersion.value++
+  associateVerifyNote.value = ''
+}
+
+// 账号代际切换（登出/401 终态）：B1 会话整域丢弃（新账号同 riskId 不见旧原号）
+// 并复用页内 clearReads 使旧详情/候选请求失效，新合法详情从正常入口重读。
+const stopGenerationWatch = onSessionGenerationChange(() => {
+  discardAssociateScope()
+  clearReads()
+})
+
+// 读拒绝（403/终态401）或锚点 404 同形不可见：该范围写效力终止——终止本锚
+// 作用域并关闭对话框；5xx/网络类 error 保持可重试，不终止。
+watch(associationState, state => {
+  const scopeDead = state.kind === 'denied' || (state.kind === 'error' && state.notFound === true)
+  if (!scopeDead) return
+  const anchorId = detail.value.kind === 'ready' ? detail.value.id : undefined
+  if (anchorId !== undefined) terminateAssociateScope(anchorId)
+  if (associateVisible.value) closeAssociate()
+}, { flush: 'sync' })
+
 /** 版本冲突：列表已回读最新 revision，提示关闭后按最新内容重试；不盲目覆盖。 */
 function conflictHint(session: { phase: WritePhase, conflict: boolean } | undefined): boolean {
   return !!session && session.phase !== 'unknown' && session.conflict
@@ -535,6 +849,9 @@ function clearReads() {
   clearDispatchSelection()
   clearList()
   closeDetail()
+  peerClearList()
+  resetPeerPicker()
+  associationReads.clear()
 }
 
 onMounted(applyFilters)
@@ -548,11 +865,17 @@ watch(canRegister, allowed => {
     closeRegistration()
     closeAssess()
     closeAssign()
+    // 权限撤销/失活即终止全部 B1 作用域：恢复后旧回调不得关新弹窗或回读
+    endAllAssociateScopes()
+    closeAssociate()
   }
 }, { flush: 'sync' })
 onActivated(() => { active.value = true })
 onDeactivated(() => { active.value = false })
-onScopeDispose(clearReads)
+onScopeDispose(() => {
+  stopGenerationWatch()
+  clearReads()
+})
 </script>
 
 <template>
@@ -712,6 +1035,42 @@ onScopeDispose(clearReads)
           <div class="risk-description">{{ detail.record.description || '—' }}</div>
         </el-descriptions-item>
       </el-descriptions>
+      <!-- 疑似同一风险：锚点=当前详情；对端行来自服务端可见集，点击沿正式详情端点打开另一端 -->
+      <section
+        v-if="detail.kind === 'ready'" data-testid="risk-associations" aria-label="疑似同一风险"
+        class="risk-associations"
+      >
+        <div class="risk-associations-head">
+          <h3 class="risk-associations-heading">疑似同一风险</h3>
+          <el-button
+            v-if="canRegister && associationEntryVisible" data-testid="associate-open" type="primary"
+            @click="openAssociate"
+          >标记疑似同一风险</el-button>
+        </div>
+        <p v-if="associationState.kind === 'loading'" role="status">正在加载疑似同一风险…</p>
+        <template v-else-if="associationState.kind === 'error' || associationState.kind === 'denied'">
+          <el-alert :title="associationState.message" type="error" :closable="false" />
+          <el-button v-if="associationState.kind === 'error'" class="mt-2" @click="retryAssociations">重试</el-button>
+        </template>
+        <el-empty v-else-if="associationState.kind === 'empty'" description="暂无疑似同一风险记录" role="status" />
+        <template v-else-if="associationData">
+          <ul class="risk-association-list">
+            <li v-for="peer in associationData.items" :key="peer.id">
+              <button
+                type="button" class="risk-action" data-testid="association-peer"
+                :aria-label="`查看 ${peer.human_key} 详情`" @click="openPeer(peer.id)"
+              ><span class="risk-association-key">{{ peer.human_key }}</span> {{ peer.title }}</button>
+            </li>
+          </ul>
+          <el-pagination
+            v-if="associationData.total > associationData.page_size" data-testid="associations-pager"
+            :current-page="associationData.page" :page-size="associationData.page_size"
+            :total="associationData.total" layout="prev, pager, next, total"
+            @current-change="changeAssociationPage"
+          />
+          <el-button v-else-if="associationPage > 1" class="mt-2" @click="changeAssociationPage(1)">返回第一页</el-button>
+        </template>
+      </section>
     </el-drawer>
 
     <el-dialog
@@ -891,6 +1250,83 @@ onScopeDispose(clearReads)
         >{{ assignPending ? '提交中…' : assignSession?.phase === 'unknown' ? '原号重投' : '确认责任' }}</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-if="canRegister" :model-value="associateVisible" title="标记疑似同一风险" width="min(520px, 100vw)"
+      :close-on-click-modal="false" :close-on-press-escape="true"
+      @update:model-value="visible => { if (!visible) closeAssociate() }"
+    >
+      <p class="risk-dialog-target">
+        {{ associateTarget ? `${associateTarget.human_key} ${associateTarget.title}` : '' }}
+      </p>
+      <el-alert
+        v-if="associateSession?.phase === 'unknown'" :title="associateSession.error" type="warning" :closable="false"
+      />
+      <el-alert v-else-if="associateSession?.error" :title="associateSession.error" type="error" :closable="false" />
+      <p v-if="associateSession?.phase === 'unknown'" class="risk-operation-id">
+        原操作号（待核查）：<code>{{ associateSession.operationId }}</code>
+      </p>
+      <p v-if="associateSession?.phase === 'unknown'" class="risk-operation-id">
+        原对端：<code>{{ associateSession.input.peer_id }}</code>
+      </p>
+      <p v-if="associateSession?.phase === 'unknown' && associateVerifyNote" class="risk-verify-note" role="status">{{ associateVerifyNote }}</p>
+      <template v-if="associateSession?.phase !== 'unknown'">
+        <el-form label-position="top" class="mt-4" @submit.prevent>
+          <el-form-item label="对端风险（从可见列表选择）">
+            <div class="risk-peer-search">
+              <el-input
+                v-model="peerFilters.q" data-testid="associate-peer-search" clearable placeholder="编号或标题"
+                :disabled="associatePending" @keydown.enter="searchPeers"
+              />
+              <el-button data-testid="associate-peer-search-btn" :disabled="associatePending" @click="searchPeers">搜索</el-button>
+            </div>
+            <p v-if="peerListState.kind === 'loading'" role="status">正在加载可选风险…</p>
+            <el-alert
+              v-else-if="peerListState.kind === 'error'" :title="peerListState.message"
+              type="error" :closable="false"
+            />
+            <el-empty v-else-if="peerListState.kind === 'empty'" description="当前可见结果中没有可选风险" role="status" />
+            <template v-else-if="peerListState.kind === 'ready'">
+              <ul v-if="peerRows.length" class="risk-association-list">
+                <li v-for="peer in peerRows" :key="peer.risk.id">
+                  <button
+                    type="button" class="risk-action" data-testid="associate-peer-option"
+                    :aria-pressed="selectedPeer?.id === peer.risk.id"
+                    :aria-label="`选择 ${peer.risk.human_key}`"
+                    :disabled="associatePending" @click="selectPeer(peer)"
+                  ><span class="risk-association-key">{{ peer.risk.human_key }}</span> {{ peer.title }}</button>
+                </li>
+              </ul>
+              <p v-else role="status">当前页无可选风险</p>
+              <el-pagination
+                v-if="peerTotal > PEER_PAGE_SIZE" data-testid="associate-peer-pager"
+                :current-page="peerPage" :page-size="PEER_PAGE_SIZE" :total="peerTotal"
+                layout="prev, pager, next, total" @current-change="changePeerPage"
+              />
+              <el-button v-else-if="peerPage > 1" class="mt-2" @click="changePeerPage(1)">返回第一页</el-button>
+            </template>
+          </el-form-item>
+        </el-form>
+        <p v-if="selectedPeer" class="risk-peer-selected" role="status">
+          已选择：{{ selectedPeer.human_key }} {{ selectedPeer.title }}
+        </p>
+      </template>
+      <template #footer>
+        <el-button
+          v-if="associateSession?.phase === 'unknown'" :disabled="associateVerifying || associatePending"
+          @click="verifyAssociate"
+        >{{ associateVerifying ? '核查中…' : '只读核查' }}</el-button>
+        <el-button
+          v-if="associateSession?.phase === 'unknown'" :disabled="associateVerifying" @click="discardAssociate"
+        >放弃此次提交</el-button>
+        <el-button v-else @click="closeAssociate">取消</el-button>
+        <el-button
+          type="primary" data-testid="associate-confirm"
+          :disabled="associatePending || associateVerifying || (associateSession?.phase !== 'unknown' && !selectedPeer)"
+          @click="submitAssociate"
+        >{{ associatePending ? '提交中…' : associateSession?.phase === 'unknown' ? '原号重投' : '确认关联' }}</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -952,5 +1388,41 @@ onScopeDispose(clearReads)
 .dept-stats-denied {
   width: 100%;
   margin-top: 8px;
+}
+.risk-associations {
+  margin-top: 16px;
+}
+.risk-associations-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.risk-associations-heading {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.risk-association-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.risk-association-list li {
+  margin-block: 4px;
+}
+.risk-association-key {
+  color: var(--el-text-color-secondary);
+  margin-right: 6px;
+}
+.risk-peer-search {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+.risk-peer-selected {
+  margin: 8px 0 0;
+  color: var(--el-color-primary);
+  overflow-wrap: anywhere;
 }
 </style>

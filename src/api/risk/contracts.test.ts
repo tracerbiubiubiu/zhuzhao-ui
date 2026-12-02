@@ -1,7 +1,8 @@
 import { expect, expectTypeOf, it } from 'vitest'
 import {
   ownerUnconfirmed, riskListParams, riskReceiptMatches, toRiskTablePage, validateRiskDetail,
-  validateRiskReceipt, validateRiskRegistration, validateAssignResult, validateAssessResult, validateCreateResult,
+  validateRiskReceipt, validateRiskRegistration, validateAssociations, validateAssociateResult,
+  riskReceiptMatchesAssociate, validateAssignResult, validateAssessResult, validateCreateResult,
   type RiskDetailDto, type RiskReceiptDto, type RiskRegistrationDraft, type RiskViewDto,
 } from './contracts'
 
@@ -262,4 +263,112 @@ it('发现键与资产引用不成对即拦截：缺发现键、缺资产或半�
   })
   expect(externalOnly.draft).toBeNull()
   expect(Object.keys(externalOnly.errors)).toEqual(['finding_key', 'asset_ref'])
+})
+
+// ─── 疑似同一风险（固定 Core a3c98e47 真实合同） ───
+// associate 回执实势：直包 RiskReceipt，command='associate'、status 恒 'confirmed'
+// （risk_operations.result_status 本命令定值，risk_association.go），携带规范两端
+// risk_id（低端）/peer_id（高端），revision 不涉及（Go omitempty 缺省）。
+const associateReceipt = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+  operation_id: 'op-assoc-1',
+  command: 'associate',
+  status: 'confirmed',
+  risk_id: '9007199254740993',
+  peer_id: '9223372036854775807',
+  created_at: '2026-12-02T12:00:00Z',
+  replayed: false,
+  ...overrides,
+})
+
+it('associate 回执精确通过：直包信封、status=confirmed、两端大 ID、revision 缺省', () => {
+  const value = validateRiskReceipt(associateReceipt())
+  expect(value).toMatchObject({
+    command: 'associate', status: 'confirmed', risk_id: '9007199254740993', peer_id: '9223372036854775807',
+  })
+  expect(value.revision).toBeUndefined()
+  expect(riskReceiptMatches(value, 'op-assoc-1', 'associate')).toBe(true)
+  expect(validateAssociateResult(associateReceipt(), 'op-assoc-1').peer_id).toBe('9223372036854775807')
+})
+
+it.each([
+  ['status 沿用旧状态集（confirmed 仅 associate 可用）', associateReceipt({ command: 'create' })],
+  ['associate 带旧状态值', associateReceipt({ status: 'new' })],
+  ['缺对端 peer_id', associateReceipt({ peer_id: undefined })],
+  ['peer_id 数字漂移（int64 须字符串）', associateReceipt({ peer_id: 7 })],
+  ['risk_id 空缺', associateReceipt({ risk_id: null })],
+  ['对端 ID 越过 int64', associateReceipt({ peer_id: '9223372036854775808' })],
+])('associate 回执漂移显式报错：%s', (_name, drifted) => {
+  expect(() => validateAssociateResult(drifted, 'op-assoc-1')).toThrow()
+})
+
+it.each([['merge'], ['ASSOCIATE'], ['associate ']])('未知命令 %s 仍被拒收', command => {
+  expect(() => validateRiskReceipt(associateReceipt({ command }))).toThrow('操作回执数据格式异常')
+})
+
+it('旧三命令保持原校验：状态按状态集，peer_id 出现即形状漂移', () => {
+  expect(validateRiskReceipt({ ...receipt, peer_id: undefined }).command).toBe('create')
+  expect(() => validateRiskReceipt({ ...receipt, peer_id: '91001' })).toThrow('操作回执数据格式异常')
+  expect(() => validateRiskReceipt({ ...receipt, status: 'confirmed' })).toThrow('操作回执数据格式异常')
+  expect(validateRiskReceipt({ ...receipt, command: 'assess' }).command).toBe('assess')
+  expect(validateRiskReceipt({ ...receipt, command: 'assign', status: 'remediating' }).command).toBe('assign')
+})
+
+it('只读核查按同号同命令匹配 associate', () => {
+  const value = validateRiskReceipt(associateReceipt({ replayed: true }))
+  expect(riskReceiptMatches(value, 'op-assoc-1', 'associate')).toBe(true)
+  expect(riskReceiptMatches(value, 'op-assoc-2', 'associate')).toBe(false)
+  expect(riskReceiptMatches(value, 'op-assoc-1', 'assign')).toBe(false)
+})
+
+// 关联列表（GET /risk-items/{id}/associations）：data 为 RiskAssociationList，
+// items 元素 id/human_key/title，total 为服务端可见总数，page/page_size 回显请求。
+const associationList = (overrides: Record<string, unknown> = {}, items: unknown[] = [
+  { id: '9007199254740993', human_key: 'RISK-20261122-0001', title: '合成漏洞' },
+  { id: '9223372036854775807', human_key: 'RISK-20261201-0009', title: '合成对端漏洞' },
+]): Record<string, unknown> => ({ items, total: items.length, page: 1, page_size: 20, ...overrides })
+
+it('关联列表经投影校验并绑定请求分页，长 ID 保留字符串', () => {
+  const value = validateAssociations(associationList(), 1, 20)
+  expect(value.items.map(item => item.id)).toEqual(['9007199254740993', '9223372036854775807'])
+  expect(value.items[1]).toEqual({ id: '9223372036854775807', human_key: 'RISK-20261201-0009', title: '合成对端漏洞' })
+  expect(value.total).toBe(2)
+  expect(value).toMatchObject({ page: 1, page_size: 20 })
+})
+
+it('超出末页：items 空而 total>0 是合法形态（服务端可见总数照显）', () => {
+  expect(validateAssociations(associationList({ items: [], total: 2, page: 3 }), 3, 20))
+    .toEqual({ items: [], total: 2, page: 3, page_size: 20 })
+})
+
+it.each([
+  ['page 回显漂移', associationList({ page: 2 }), 1, 20],
+  ['page_size 回显漂移', associationList({ page_size: 50 }), 1, 20],
+  ['total 少于本页行数', associationList({ total: 1 }), 1, 20],
+  ['total 非安全整数', associationList({ total: Number.MAX_SAFE_INTEGER + 1 }), 1, 20],
+  ['items 元素 id 数字漂移', associationList({}, [{ id: 5, human_key: 'K', title: 'T' }]), 1, 20],
+  ['items 元素 id 越过 int64', associationList({}, [{ id: '99999999999999999999', human_key: 'K', title: 'T' }]), 1, 20],
+  ['items 元素缺标题类型', associationList({}, [{ id: '91001', human_key: 'K', title: 3 }]), 1, 20],
+  ['items 非数组', associationList({ items: 'x' }), 1, 20],
+  ['信封非对象', null, 1, 20],
+])('关联列表漂移显式报错：%s', (_name, payload, page, size) => {
+  expect(() => validateAssociations(payload, page, size)).toThrow('关联列表数据格式异常')
+})
+
+it('associate 回执按无序两端配对：顺序相反同认、异对端即误配', () => {
+  const receipt = validateRiskReceipt(associateReceipt())
+  // 固定 Core 规范化 (low,high)：请求顺序相反的合法回执同认（字符串逐字比较，不转数值）
+  expect(riskReceiptMatchesAssociate(receipt, 'op-assoc-1', { id: '9223372036854775807', peer_id: '9007199254740993' })).toBe(true)
+  expect(riskReceiptMatchesAssociate(receipt, 'op-assoc-1', { id: '9007199254740993', peer_id: '9223372036854775807' })).toBe(true)
+  // 基线误配壮例：同号同命令但对端不同——不配对
+  expect(riskReceiptMatchesAssociate(receipt, 'op-assoc-1', { id: '9007199254740993', peer_id: '9007199254740995' })).toBe(false)
+  expect(riskReceiptMatchesAssociate(receipt, 'op-assoc-2', { id: '9007199254740993', peer_id: '9223372036854775807' })).toBe(false)
+  // POST 边界绑定两端：同号同命令但异对端的回执显式拒绝
+  expect(() => validateAssociateResult(
+    associateReceipt({ peer_id: '9007199254740995' }), 'op-assoc-1',
+    { operation_id: 'op-assoc-1', id: '9007199254740993', peer_id: '9223372036854775807' },
+  )).toThrow('关联回执数据格式异常')
+  expect(validateAssociateResult(
+    { ...associateReceipt(), risk_id: '9223372036854775807', peer_id: '9007199254740993' }, 'op-assoc-1',
+    { operation_id: 'op-assoc-1', id: '9007199254740993', peer_id: '9223372036854775807' },
+  ).risk_id).toBe('9223372036854775807')
 })
