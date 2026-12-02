@@ -2,6 +2,7 @@ import * as vue from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import type { AlCursor, AlDataDoc, AlFieldDef, AlTypeDef } from '@/api/al'
 import { checkRoutePermission } from '@/router/routePermission'
+import zhCn from 'element-plus/es/locale/lang/zh-cn.mjs'
 import { deferred, httpError, preparePage, renderPage, settle, setupPage } from '@/test/sfcHarness'
 import * as cursorPager from './cursorPager'
 import source from './index.vue?raw'
@@ -130,6 +131,34 @@ function findVNode(root: unknown, match: (v: { type?: unknown; props?: Record<st
     }
   }
   return undefined
+}
+/** 收集渲染子树全部叶子文本（含物化 slot），用于真实展示文字断言 */
+function collectText(root: unknown): string[] {
+  const out: string[] = []
+  const stack: unknown[] = [root]
+  while (stack.length) {
+    const node = stack.pop()
+    if (node == null) continue
+    if (typeof node !== 'object') {
+      if (typeof node === 'string' && node.trim()) out.push(node)
+      continue
+    }
+    const v = node as { children?: unknown }
+    const kids = v.children
+    if (typeof kids === 'string') out.push(kids)
+    else if (Array.isArray(kids)) stack.push(...(kids as unknown[]))
+    else if (kids && typeof kids === 'object') {
+      for (const [name, slot] of Object.entries(kids as Record<string, unknown>)) {
+        if (name !== '_' && typeof slot === 'function') {
+          let out2: unknown
+          try { out2 = (slot as (scope?: unknown) => unknown)({ row: {} }) } catch { continue }
+          if (Array.isArray(out2)) stack.push(...(out2 as unknown[]))
+          else stack.push(out2)
+        }
+      }
+    }
+  }
+  return out
 }
 /** 节点自身或默认 slot 文本（模板文本编译为 text vnode；组件内容在 slot 函数里） */
 function hasText(text: string) {
@@ -386,6 +415,57 @@ describe('AL 数据页请求参数即作用域（防混合请求）', () => {
     expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, after_created_at: 't1', after_id: '1' })
     expect(page.list.value.map((r) => r.id)).toEqual(['2'])
     expect(page.page.value).toBe(2)
+  })
+})
+
+describe('无已确认行加载态展示（真实 EP 空态缺陷回归）', () => {
+  it('无已确认行且加载中：不挂载空表格（EP 默认空态文字「暂无数据」透过遮罩可见的载体），给可见加载状态', async () => {
+    // 真实文字来源：Element Plus zh-cn locale el.table.emptyText
+    expect(zhCn.el.table.emptyText).toBe('暂无数据')
+    // 首读即在途（setup 的 watch 首读消费 deferred）——真「无已确认行」加载态
+    const loadingRead = deferred<ListResult>()
+    const { page, components } = await setup({ listAlDataApi: vi.fn().mockReturnValueOnce(loadingRead.promise) })
+    expect(page.listLoading.value).toBe(true)
+    expect(page.list.value).toEqual([])
+    const vnode = renderPage(source, page)
+    // 父提交红线：空 el-table 挂载（data 为空）——EP 内部渲染 zhCn.el.table.emptyText 透过遮罩可见
+    const loadingTable = findVNode(vnode, (v) => v.type === components.ElTable)
+    if (loadingTable) {
+      expect((loadingTable.props as { data?: unknown[] }).data).toEqual([])
+    }
+    expect(loadingTable).toBeUndefined()
+    // 加载态承载：可见可读的 status 占位（父提交此处不存在）
+    expect(findVNode(vnode, (v) => (v.props as Record<string, unknown> | undefined)?.['data-testid'] === 'al-data-loading')).toBeTruthy()
+    const texts = collectText(vnode)
+    expect(texts).not.toContain('暂无数据')
+    expect(texts).not.toContain('写入首条')
+    loadingRead.resolve({ list: [], page_size: 20, next_cursor: null })
+    await settle()
+  })
+
+  it('有已确认旧行时加载：表格与行保持原展示', async () => {
+    const { page, api, components } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1'), row('2')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    const reloadRead = deferred<ListResult>()
+    api.listAlDataApi.mockReturnValueOnce(reloadRead.promise)
+    void page.refresh()
+    await settle()
+    const vnode = renderPage(source, page)
+    const table = findVNode(vnode, (v) => v.type === components.ElTable)
+    expect((table?.props as { data?: AlDataDoc[] } | undefined)?.data?.map((r) => r.id)).toEqual(['1', '2'])
+    expect(findVNode(vnode, (v) => (v.props as Record<string, unknown> | undefined)?.['data-testid'] === 'al-data-loading')).toBeUndefined()
+    reloadRead.resolve({ list: [row('1'), row('2')], page_size: 20, next_cursor: null })
+    await settle()
+  })
+
+  it('真实成功空集：按原义显示「暂无数据」与「写入首条」', async () => {
+    const { page, api, components } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [], page_size: 20, next_cursor: null })
+    await page.refresh()
+    const vnode = renderPage(source, page)
+    expect(findVNode(vnode, (v) => v.type === components.ElEmpty && (v.props as { description?: string } | undefined)?.description === '暂无数据')).toBeTruthy()
+    expect(findVNode(vnode, (v) => v.type === components.ElButton && hasText('写入首条')(v))).toBeTruthy()
   })
 })
 
