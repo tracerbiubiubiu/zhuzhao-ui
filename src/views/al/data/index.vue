@@ -35,6 +35,11 @@
  *   纵向、类型侧栏收纳为选择器（el-select，同一 selectedType 通道，分组随
  *   option-group 保留），卡头主动作可换行——桌面分组/搜索/选型语义与废弃类型
  *   只读权限不变
+ * - 2026-12-03 选型入口边界收口：窄屏选择器候选改用可选全量类型（独立 computed，
+ *   不受桌面搜索草稿 typeFilter 影响——搜索框窄屏隐藏，其语义不适用；选择器自带
+ *   filterable 独立过滤，桌面搜索/分组状态保持）；类型清单读取错误（typesError
+ *   既有判定）时选择器禁用——与桌面错误态同口径禁止新选型，重试仍走既有告警
+ *   重试入口，成功后恢复可用（confirmedTypes 保留与表单恢复路径不变）
  */
 import { apiErrorBody, apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
@@ -81,6 +86,10 @@ const filteredTypes = computed(() => {
 })
 const activeFiltered = computed(() => filteredTypes.value.filter((t) => t.status === 'active'))
 const deprecatedFiltered = computed(() => filteredTypes.value.filter((t) => t.status === 'deprecated'))
+// 窄屏选择器候选：可选全量类型（不受桌面搜索草稿 typeFilter 影响——搜索框在窄屏
+// 隐藏，其筛选语义不适用；选择器自带 filterable 独立过滤）。桌面搜索/分组状态不变。
+const selectableActive = computed(() => allTypes.value.filter((t) => t.status === 'active'))
+const selectableDeprecated = computed(() => allTypes.value.filter((t) => t.status === 'deprecated'))
 // 分组折叠：已废弃默认收起（E2E 累积类型多——藏噪音）；搜索时强制展开命中分组
 const activeOpen = ref(true)
 const deprecatedOpen = ref(false)
@@ -761,12 +770,13 @@ useTableFit(dataTable, () => list.value)
         <el-select
           v-model="selectedType" class="al-type-select" filterable
           placeholder="选择类型" aria-label="选择活动类型"
+          :disabled="!!typesError"
         >
           <el-option-group label="使用中">
-            <el-option v-for="t in activeFiltered" :key="t.type_name" :label="t.type_name" :value="t.type_name" />
+            <el-option v-for="t in selectableActive" :key="t.type_name" :label="t.type_name" :value="t.type_name" />
           </el-option-group>
-          <el-option-group v-if="deprecatedFiltered.length" label="已废弃（只读）">
-            <el-option v-for="t in deprecatedFiltered" :key="t.type_name" :label="`${t.type_name}（已废弃，只读）`" :value="t.type_name" />
+          <el-option-group v-if="selectableDeprecated.length" label="已废弃（只读）">
+            <el-option v-for="t in selectableDeprecated" :key="t.type_name" :label="`${t.type_name}（已废弃，只读）`" :value="t.type_name" />
           </el-option-group>
         </el-select>
         <el-input v-model="typeFilter" class="al-type-search mb-2" placeholder="搜索类型" clearable size="small" />
