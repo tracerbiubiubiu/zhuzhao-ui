@@ -7,7 +7,10 @@ function setup() {
   const api = { getTaskApi: vi.fn(), RUN_STATUS: {} }
   const { page, lifecycle } = setupPage(source, {
     '@/api/task': api, 'element-plus': {}, 'vue-router': { useRoute: () => ({ query: {} }) },
-    '@/common/auth': { usePermission: () => ({ hasPerm: () => false }) },
+    '@/common/auth': { usePermission: () => ({ hasPerm: () => false }), isLoggedIn: () => true },
+    '@/common/auth/tokenStorage': { getSessionGeneration: () => 0, onSessionGenerationChange: () => () => {} },
+    '@/router/routePermission': { checkRoutePermission: () => ({ allow: true, degraded: false, reason: 'exempt' }) },
+    '@/store/modules/user': { useUserStore: () => ({ profile: null, permissions: [] }) },
     './maintenanceGuidance': guidance,
     '@/components/FilterBar/index.vue': {}, '@/components/ProTable/index.vue': {}, '@/components/CronBuilder/index.vue': {},
   })

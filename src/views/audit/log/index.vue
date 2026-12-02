@@ -6,10 +6,14 @@
  *   服务端严格解析，start>end 由后端 400 显式提示）
  * - offset 分页（ProTable）；行展开显 request_body/user_agent（审计溯源载荷）
  * - P4-8 对账/指标极简查询页：后端本体未开工（穿插池件），本页不含——随本体批交付
+ * - 2026-12-02 读取作用域批：主日志表接 ProTable readScope（会话代次经既有代次观察镜像
+ *   响应式+主体+权限+当前过滤；换代补读发出前现查激活/当前路由/会话/路由可达（无 route:
+ *   码族降级放行），失效置 stale 恢复恰补一次，过滤仍走防抖即时生效口径）
  */
 import { apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
-import { onActivated, onDeactivated, onScopeDispose, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onScopeDispose, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElAlert, ElButton, ElCard, ElDatePicker, ElDescriptions, ElDescriptionsItem, ElDrawer, ElInput, ElOption, ElPagination, ElSelect, ElTabPane, ElTable, ElTableColumn, ElTabs, ElTag, ElRadioButton, ElRadioGroup} from 'element-plus'
 import ProTable from '@/components/ProTable/index.vue'
 import UserNameText from '@/components/UserNameText/index.vue'
@@ -17,6 +21,10 @@ import type { ProTableColumn } from '@/components/ProTable/types'
 import { listAuditLogsApi, type AuditLogRow, listPanicsApi, reconcileAuditApi, type PanicRow } from '@/api/audit'
 import FilterBar from '@/components/FilterBar/index.vue'
 import { useAutoFilterRun, useDatePresetRange, useTableFit } from '@vea/hooks'
+import { isLoggedIn } from '@/common/auth'
+import { getSessionGeneration, onSessionGenerationChange } from '@/common/auth/tokenStorage'
+import { checkRoutePermission } from '@/router/routePermission'
+import { useUserStore } from '@/store/modules/user'
 
 // keep-alive 契约：name=动态路由名（菜单 code audit_log，组件路径 audit/log/index）
 defineOptions({ name: 'audit_log_page' })
@@ -29,10 +37,84 @@ const presetValue = datePreset.preset
 const applyPreset = datePreset.apply
 watch(datePreset.range, (r) => { search.range = (r ?? []) as string[] })
 
-// 筛选即时生效（筛选栏配方触发口径：全部控件变更即查，文本防抖 300ms 收敛）
+// 读取作用域（ticket 列表同款）：会话代次+主体+有效权限+当前过滤——任一维度变化即换范围，
+// ProTable 据此隔离等待/失败与旧数据；迟到回包不落新范围（契约见 ProTable/readScope.test.ts）。
+// 过滤抽 computed 与 fetcher 同源（条件即作用域的一部分）。会话代次非反应式，且存在绕过
+// resetState 的 clearTokens 直调（请求层 401 终态兜底，Pinia 未初始化分支仅清 token）——
+// 挂载型 UI 按既有接缝 onSessionGenerationChange 镜像为响应式（onScopeDispose 退订），
+// 代次切换即失效旧读、不误发无会话请求。
+const userStore = useUserStore()
+const route = useRoute()
+const permissionScope = computed(() => JSON.stringify([userStore.profile?.id, userStore.permissions]))
+const sessionGeneration = ref(getSessionGeneration())
+const stopGenerationWatch = onSessionGenerationChange(() => { sessionGeneration.value = getSessionGeneration() })
+onScopeDispose(stopGenerationWatch)
+const filters = computed(() => ({
+  ...(search.employee_no ? { employee_no: search.employee_no.trim() } : {}),
+  ...(search.path ? { path: search.path.trim() } : {}),
+  ...(search.method.length ? { method: search.method.join(',') } : {}),
+  ...(search.range?.[0] ? { start: String(search.range[0]) } : {}),
+  ...(search.range?.[1] ? { end: String(search.range[1]) } : {}),
+}))
+const readScope = computed(() => JSON.stringify([sessionGeneration.value, userStore.profile?.id, userStore.permissions, filters.value]))
+// 主动补读发出前现查：页激活、当前路由、会话仍有效（clearTokens 直调可留旧 profile，凭
+// isLoggedIn 判断）与路由可达（checkRoutePermission：无 route: 码族降级放行）。任一失效
+// 不发出、保持 stale 留待恢复恰补一次；筛选/重置等既有用户入口不设门。排读成功即消 stale
+// 并置 pending——同一调度批次只发一次，排队到发出间隙失效则置回 stale。
+let auditPageActive = false
+let logsScopeStale = false
+let logsProactiveReadPending = false
+let logsPendingReadScope = ''
+let logsCoveredScope = ''
+let logsScopeAtFilterEdit = ''
+function canProactiveRead(): boolean {
+  return auditPageActive
+    && route.path === '/audit'
+    && isLoggedIn()
+    && checkRoutePermission({ path: '/audit' }, userStore.permissions).allow
+}
+// 去重只作用于同一段实际作用域：作用域一变即清 covered——重入同值作用域必须重读
+//（ProTable 每次真实作用域变化都同步清上次读数）。记录筛选变更时的会话及有效作用域，
+// 过时防抖不得以新账号借发（页面内最小调度，不改共享 hook）
+watch(readScope, () => { logsCoveredScope = '' })
+watch(search, () => { logsScopeAtFilterEdit = readScope.value })
+// 页面排程读统一出口（换代 watcher / 激活重放 / 重置）：排队记快照作用域，发出前现查
+// canProactiveRead()——排队到发出间隙的离台/撤权/清会话不发出，置 stale 留待恢复恰补
+// 一次；排队后作用域已变则让位。同快照重复排程合并为一次；发出成功记 covered 作用域
+// ——防抖到点同范围让位（合并重置显式读的防抖回声）。
+function scheduleLogsRead(queuedScope: string): void {
+  if (logsProactiveReadPending && logsPendingReadScope === queuedScope) return
+  logsProactiveReadPending = true
+  logsPendingReadScope = queuedScope
+  logsScopeStale = false
+  void nextTick(() => {
+    logsProactiveReadPending = false
+    if (!canProactiveRead()) { logsScopeStale = true; return }
+    if (readScope.value !== queuedScope) return
+    logsCoveredScope = queuedScope
+    tableRef.value?.refresh({ resetPage: true })
+  })
+}
+// 主体/权限换代补读：默认 pre flush 把 resetState/loadSession 同 tick 的 profile+permissions
+// 双写合并为一轮恰一次；经排程出口发出（现查 + 快照让位 + 单批合并）。筛选变化仍走下方
+// 防抖即时生效口径。
+watch(permissionScope, () => {
+  if (!canProactiveRead()) { logsScopeStale = true; return }
+  scheduleLogsRead(readScope.value)
+})
+
+// 筛选即时生效（筛选栏配方触发口径：全部控件变更即查，文本防抖 300ms 收敛）。防抖到点
+// 现查：离台/失效不后台发读（置 stale，恢复激活按有效条件恰补一次）；显式排程读已覆盖
+// 同一作用域时让位（合并重置显式读的防抖回声，见 logsCoveredScope）
 useAutoFilterRun(
   () => ({ ...search, range: search.range }),
-  () => tableRef.value?.refresh({ resetPage: true }),
+  () => {
+    if (!canProactiveRead()) { logsScopeStale = true; return }
+    if (readScope.value !== logsScopeAtFilterEdit) return // 会话/作用域已变的过时防抖：不以新账号借发
+    if (readScope.value === logsCoveredScope) return
+    logsCoveredScope = readScope.value
+    tableRef.value?.refresh({ resetPage: true })
+  },
 )
 
 function onReset() {
@@ -41,19 +123,13 @@ function onReset() {
   search.method = []
   search.range = []
   datePreset.reset()
-  tableRef.value?.refresh({ resetPage: true })
+  // 同 tick 清了过滤（作用域入参）——经排程出口延至 nextTick：发出前现查，排队后离页/
+  // 失效不后台发读（恢复激活恰补一次），作用域已变让位
+  scheduleLogsRead(readScope.value)
 }
 
 function fetcher(params: { page: number; page_size: number }) {
-  return listAuditLogsApi({
-    page: params.page,
-    page_size: params.page_size,
-    ...(search.employee_no ? { employee_no: search.employee_no.trim() } : {}),
-    ...(search.path ? { path: search.path.trim() } : {}),
-    ...(search.method.length ? { method: search.method.join(',') } : {}),
-    ...(search.range?.[0] ? { start: String(search.range[0]) } : {}),
-    ...(search.range?.[1] ? { end: String(search.range[1]) } : {}),
-  })
+  return listAuditLogsApi({ ...params, ...filters.value })
 }
 
 const columns: ProTableColumn[] = [
@@ -128,11 +204,24 @@ let panicsSeq = 0
 let panicsPaused = false
 function pausePanics() { panicsPaused = true; panicsSeq++; panicsLoading.value = false }
 onActivated(() => {
+  auditPageActive = true
   if (panicsPaused && activeTab.value === 'panics') void fetchPanics()
   panicsPaused = false
+  if (logsScopeStale) {
+    scheduleLogsRead(readScope.value)
+  }
 })
-onDeactivated(pausePanics)
+onDeactivated(() => {
+  pausePanics()
+  auditPageActive = false
+})
 onScopeDispose(pausePanics)
+// 首次正常挂载不走 keep-alive activate（AppView :include 由 post watch 后置，mounted=1/activated=0）
+// ——active 与真实挂载/销毁同步维护：挂载即 active，实际销毁（unmount/scope dispose，含同路径
+// 轮换）即 inactive 并作废未发排程读；KeepAlive 的 activate/deactivate 仍保留
+onMounted(() => { auditPageActive = true })
+onUnmounted(() => { auditPageActive = false })
+onScopeDispose(() => { auditPageActive = false })
 async function fetchPanics(p = panicsPage.value) {
   const seq = ++panicsSeq
   panicsPage.value = p
@@ -193,7 +282,7 @@ async function copyPanicStack() {
     <el-tabs v-model="activeTab" class="fill-tabs">
       <el-tab-pane label="审计日志" name="logs">
     <el-card shadow="never">
-      <ProTable ref="tableRef" :columns="columns" :fetcher="fetcher" fill>
+      <ProTable ref="tableRef" :columns="columns" :fetcher="fetcher" :read-scope="readScope" fill>
         <template #search>
           <FilterBar :visible="4">
             <!-- placeholder 式+日期快捷段（2026-10-29 统一形态批：label 式/常驻 daterange 双漂移整改） -->
