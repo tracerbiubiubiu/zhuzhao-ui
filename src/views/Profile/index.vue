@@ -10,7 +10,7 @@
  */
 
 import { formatDateTime } from '@/utils/datetime'
-import { reactive, ref, computed } from 'vue'
+import { reactive, ref, shallowRef, computed, watch, onActivated, onDeactivated, onScopeDispose } from 'vue'
 import {
   ElCard, ElForm, ElFormItem, ElInput, ElButton, ElDescriptions,
   ElDescriptionsItem, ElAlert, ElTag, ElMessage, ElMessageBox,
@@ -19,6 +19,7 @@ import {
 import type { FormInstance, FormRules } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { useUserStore } from '@/store/modules/user'
+import { getSessionGeneration, onSessionGenerationChange } from '@/common/auth/tokenStorage'
 import { updateProfileApi, fetchProfileApi } from '@/api/user'
 import { createPatApi, listPatsApi, revokePatApi, type PatRow } from '@/api/user/pat'
 import StorageAvatarUpload from '@/components/StorageAvatarUpload.vue'
@@ -33,6 +34,52 @@ const userStore = useUserStore()
 const formRef = ref<FormInstance>()
 const loading = ref(false)
 const errorMsg = ref('')
+
+const ownerId = computed(() => userStore.profile?.id)
+const identityVersion = ref(0)
+// 每次重新激活产生新的引用，旧页面动作不会随 keep-alive 恢复。
+const avatarPage = shallowRef<object | null>({})
+let avatarAttempt = 0
+let appliedAvatarAttempt = 0
+
+function invalidateIdentity() {
+  ++identityVersion.value
+  loading.value = false
+  errorMsg.value = ''
+}
+const stopGenerationWatch = onSessionGenerationChange(invalidateIdentity)
+watch(ownerId, invalidateIdentity, { flush: 'sync' })
+onActivated(() => { avatarPage.value ??= {} })
+onDeactivated(() => { avatarPage.value = null })
+onScopeDispose(() => {
+  avatarPage.value = null
+  stopGenerationWatch()
+})
+
+function captureAccount() {
+  const owner = ownerId.value
+  const generation = getSessionGeneration()
+  const version = identityVersion.value
+  const isSameAccount = () => !!owner && owner === ownerId.value
+    && version === identityVersion.value && generation === getSessionGeneration()
+  return { generation, isSameAccount }
+}
+
+function captureAvatarScope() {
+  const account = captureAccount()
+  const page = avatarPage.value
+  return {
+    ...account,
+    attempt: ++avatarAttempt,
+    isCurrent: () => page !== null && avatarPage.value === page && account.isSameAccount(),
+  }
+}
+
+function updateAvatar(url: string, scope: ReturnType<typeof captureAvatarScope>) {
+  if (!scope.isSameAccount() || scope.attempt <= appliedAvatarAttempt || !userStore.profile) return
+  appliedAvatarAttempt = scope.attempt
+  userStore.profile.avatar = url
+}
 
 const form = reactive({
   real_name: userStore.profile?.real_name ?? '',
@@ -49,8 +96,9 @@ const rules: FormRules = {
 const canSubmit = computed(() => !loading.value)
 
 async function handleSubmit() {
+  const { isSameAccount } = captureAccount()
   const valid = await formRef.value?.validate().catch(() => false)
-  if (!valid) return
+  if (!valid || !isSameAccount()) return
   loading.value = true
   errorMsg.value = ''
   try {
@@ -65,14 +113,22 @@ async function handleSubmit() {
       ...(form.email.trim() ? { email: form.email.trim() } : {}),
       ...(form.phone.trim() ? { phone: form.phone.trim() } : {}),
     })
-    // 重拉资料刷新 store（头像等全局消费点同步）
-    userStore.profile = await fetchProfileApi()
+    if (!isSameAccount()) return
+    // 重拉资料时保留请求发出后已确认的新头像。
+    const avatarAtRead = userStore.profile?.avatar
+    const profile = await fetchProfileApi()
+    if (!isSameAccount()) return
+    const current = userStore.profile
+    userStore.profile = current && current.avatar !== avatarAtRead
+      ? { ...profile, avatar: current.avatar }
+      : profile
     ElMessage.success('资料已更新')
   } catch (err: unknown) {
+    if (!isSameAccount()) return
     const resp = (err as { response?: { data?: { message?: string } } })?.response?.data
     errorMsg.value = resp?.message ?? '保存失败，请稍后重试'
   } finally {
-    loading.value = false
+    if (isSameAccount()) loading.value = false
   }
 }
 
@@ -187,7 +243,8 @@ function formatTime(iso?: string | null): string {
       <div class="flex items-center gap-4 mb-2">
         <StorageAvatarUpload
           :current-avatar="userStore.profile?.avatar || undefined"
-          @avatar-changed="(url: string) => userStore.profile && (userStore.profile.avatar = url)"
+          :capture-scope="captureAvatarScope"
+          @avatar-changed="updateAvatar"
         />
         <el-descriptions :column="2" border>
           <el-descriptions-item label="用户名">{{ userStore.profile?.username ?? '—' }}</el-descriptions-item>
