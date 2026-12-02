@@ -95,6 +95,7 @@ async function setup({ perms = READ_PERMS, listAlDataApi }: { perms?: string[]; 
     },
     '@/store/modules/user': { useUserStore: () => userStore },
     '@/router/routePermission': { checkRoutePermission },
+    '@/components/TagsView/tagRefresh': { registerTagRefresh: () => () => {} },
   }
   const { page, lifecycle } = setupPage<ListPage>(source, libs)
   page.selectedType.value = 'synthetic_edit'

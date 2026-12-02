@@ -20,6 +20,9 @@
  *   信号）——换代即清旧行与旧详情引用并失效在途，撤权不补发新读。读发送/采用前校验
  *   会话+读权（撤权/换代作废排队中的旧筛选防抖与迟到回包），失效清行后空态须有已
  *   成功读取（rowsScope）才显示，不以「暂无数据」冒充成功空集
+ * - 2026-12-03 页签刷新页内通道：当前页签「重新加载」（按钮/菜单同入口，TagsView
+ *   tagRefresh 注册表中转）不清缓存不重入，沿精确已生效类型/真实筛选/当前页/原游标
+ *   只重读一次；登记随实例释放，未接入路由保持原 /redirect 分支
  */
 import { apiErrorBody, apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
@@ -38,6 +41,7 @@ import {
   type AlCursor, type AlDataDoc, type AlFieldDef, type AlTypeDef,
 } from '@/api/al'
 import { getSessionGeneration, isLoggedIn, onSessionGenerationChange } from '@/common/auth/tokenStorage'
+import { registerTagRefresh } from '@/components/TagsView/tagRefresh'
 import { checkRoutePermission } from '@/router/routePermission'
 import { useUserStore } from '@/store/modules/user'
 import { popCursor, pushCursor, resetCursor } from './cursorPager'
@@ -206,6 +210,14 @@ function retryList() {
   const failed = lastFailedRead.value
   if (failed) return fetchWithParams(failed.type, failed.params, true)
   return fetchPage(cursorStack.value[cursorStack.value.length - 1] ?? null)
+}
+
+/** 页签「重新加载」（当前页签页内通道，TagsView 中转——按钮与页签菜单同入口）：
+ *  沿精确已生效类型/真实筛选参数/当前页/原游标只重读一次，不清缓存不重入；
+ *  暂态失败沿同作用域保留旧行标旧数据，页内重试精确重发原读 */
+function reloadCurrentView() {
+  if (!selectedType.value) return
+  return fetchWithParams(selectedType.value, buildListParams(effectiveFilter(), pageSize.value, cursorStack.value[cursorStack.value.length - 1] ?? null))
 }
 
 function goNext() {
@@ -689,6 +701,10 @@ function readContextValid(): boolean {
 function currentSessionScope(): string {
   return JSON.stringify([sessionGeneration.value, userStore.profile?.id, canReadAlData.value])
 }
+// 页签「重新加载」页内通道登记（内存级，随实例作用域释放；未接入路由保持原 /redirect 刷新；
+// 不持久化、不跨身份保留数据——换代/撤权清行由上方 watcher 承载）
+const releaseTagRefresh = registerTagRefresh('al_data', reloadCurrentView)
+onScopeDispose(releaseTagRefresh)
 function invalidateDataScope() {
   ++fetchSeq
   resetCursor(cursorStack.value)

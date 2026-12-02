@@ -83,6 +83,7 @@ async function setup(schema = fields) {
     '@/common/auth/tokenStorage': { getSessionGeneration: () => 1, isLoggedIn: () => true, onSessionGenerationChange: () => () => {} },
     '@/store/modules/user': { useUserStore: () => ({ profile: { id: 'synthetic' }, permissions: ['activelist:data:read'] }) },
     '@/router/routePermission': { checkRoutePermission },
+    '@/components/TagsView/tagRefresh': { registerTagRefresh: () => () => {} },
   }
   const { page, lifecycle } = setupPage<Page>(source, libs)
   page.selectedType.value = 'synthetic_edit'
