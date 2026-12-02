@@ -12,6 +12,9 @@
  *   软删本就放行），写入/导入/编辑随 409 门同步隐藏
  * - 2026-10-12 两栏改版：类型选择由下拉改**左右双栏**（左类型清单分组+搜索，右数据区）——
  *   类型全集与废弃态一眼可见；废弃只读/门控语义不变
+ * - 2026-12-03 失败恢复（合同 §4）：同作用域刷新失败保留旧行与该页分页并标「旧数据」+
+ *   重试（只读不写）；首读失败/成功空集/终态 401/403/404 撤权分别展示；换类型/有效筛选/
+ *   页号先清旧行与作用域，防抖期间迟到旧响应不回填（rowsScope 绑定响应采用资格）
  */
 import { apiErrorBody, apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
@@ -81,11 +84,33 @@ function fieldTypeLabel(t: AlFieldDef['type']): string {
 const list = ref<AlDataDoc[]>([])
 const listLoading = ref(false)
 const listError = ref('')
+/** 旧数据标记：同作用域刷新失败保留旧行时置位（重试成功或作用域变更即清除） */
+const listStale = ref(false)
 const pageSize = ref(20)
 const nextCursor = ref<AlCursor | null>(null)
 /** 页栈：stack[k-1]=第 k 页末 cursor——上一页弹栈、下一页压栈（纯函数见 cursorPager） */
 const cursorStack = ref<AlCursor[]>([])
 const page = computed(() => cursorStack.value.length + 1)
+
+/** 行作用域（frontend-page-family-detail §4 上下文键）：当前表格行对应的类型/筛选/页号。
+ *  刷新失败只有作用域完全相同才保留旧行；换作用域先清行——失败或迟到回包不得把
+ *  跨作用域内容留下（切类型/有效筛选/页号变更清旧行与作用域）。 */
+interface ListRowsScope { type: string; q: string; field: string; value: string; page: number }
+const rowsScope = ref<ListRowsScope | null>(null)
+function currentRowsScope(): ListRowsScope {
+  return { type: selectedType.value, q: filt.q, field: filt.field, value: filt.value, page: cursorStack.value.length + 1 }
+}
+function sameRowsScope(a: ListRowsScope | null, b: ListRowsScope | null): boolean {
+  return !!a && !!b && a.type === b.type && a.q === b.q && a.field === b.field && a.value === b.value && a.page === b.page
+}
+/** 终态读失败（撤权 401/403、查无 404）：清旧行不保留。401 带 __sessionTransient 是
+ *  请求层续期抖动标记（errorBehavior §3.3 同源）——属暂态，走旧数据保留分支。 */
+function isTerminalReadError(err: unknown): boolean {
+  const e = err as { response?: { status?: number }; __sessionTransient?: boolean } | null
+  const status = e?.response?.status
+  if (status === 401) return !e?.__sessionTransient
+  return status === 403 || status === 404
+}
 
 // 审计修复（2026-09-30 P2）：切类型竞态守卫（ticket/create 的 fieldsSeq 同款）——
 // 旧类型在途响应后到不得覆盖新选中类型
@@ -93,8 +118,17 @@ let fetchSeq = 0
 async function fetchPage(cursor: AlCursor | null) {
   if (!selectedType.value) return
   const seq = ++fetchSeq
+  const reqScope = currentRowsScope()
+  const retryingRows = sameRowsScope(reqScope, rowsScope.value)
   listLoading.value = true
   listError.value = ''
+  listStale.value = false
+  if (!retryingRows) {
+    // 换作用域读取（类型/筛选/页号变化）：先清旧行与该页已知分页，防相反时序回包填回旧内容
+    list.value = []
+    nextCursor.value = null
+    rowsScope.value = null
+  }
   try {
     const res = await listAlDataApi(selectedType.value, {
       page_size: pageSize.value,
@@ -103,18 +137,34 @@ async function fetchPage(cursor: AlCursor | null) {
       ...(filt.field && filt.value ? { field: filt.field, value: filt.value } : {}),
       ...(cursor ? { after_created_at: cursor.after_created_at, after_id: cursor.after_id } : {}),
     })
-    if (seq !== fetchSeq) return // 已切别的类型——弃置过期响应
+    if (seq !== fetchSeq) return // 已有更新请求在途——弃置过期响应
+    if (!sameRowsScope(reqScope, currentRowsScope())) return // 发起后防抖期间筛选已改——响应不代表当前有效范围
     list.value = res.list
     pageSize.value = res.page_size
     nextCursor.value = res.next_cursor
+    rowsScope.value = reqScope
   } catch (err) {
     if (seq !== fetchSeq) return
-    list.value = []
-    listError.value = apiReadError(err)
-    nextCursor.value = null
+    if (!sameRowsScope(reqScope, currentRowsScope())) return
+    if (!isTerminalReadError(err) && retryingRows && list.value.length) {
+      // 同作用域刷新失败：保留旧行与该页已知分页状态，标「旧数据」供重试——错误不冒充零条
+      listError.value = apiReadError(err)
+      listStale.value = true
+    } else {
+      // 首次失败/终态撤权或查无/作用域已变：清旧行——错误与「无数据」空态区分展示
+      list.value = []
+      nextCursor.value = null
+      rowsScope.value = null
+      listError.value = apiReadError(err)
+    }
   } finally {
     if (seq === fetchSeq) listLoading.value = false
   }
+}
+
+/** 失败重试：以失败读取的当前页与实际参数重读（只读——不重放任何业务写） */
+function retryList() {
+  return fetchPage(cursorStack.value[cursorStack.value.length - 1] ?? null)
 }
 
 function goNext() {
@@ -698,11 +748,14 @@ useTableFit(dataTable, () => list.value)
           <el-button size="small" @click="resetFilt">重置</el-button>
         </div>
 
-        <el-alert v-if="selectedType && listError" :title="listError" type="error" :closable="false"><el-button size="small" @click="fetchPage(cursorStack[cursorStack.length - 1] ?? null)">重试</el-button></el-alert>
+        <el-alert v-if="selectedType && listError" :title="listError" type="error" :closable="false">
+          <el-tag v-if="listStale" size="small" type="warning" data-testid="al-data-stale">旧数据</el-tag>
+          <el-button size="small" @click="retryList">重试</el-button>
+        </el-alert>
         <el-empty v-if="selectedType && !listLoading && !listError && !list.length" description="暂无数据">
           <el-button v-if="!isDeprecated" v-permission="'activelist:data:write'" type="primary" @click="openCreate">写入首条</el-button>
         </el-empty>
-        <template v-else-if="selectedType && !listError">
+        <template v-else-if="selectedType && (list.length || !listError)">
           <!-- min-h-0 flex-1 + height 100%：表格吃满剩余视口内部滚动（fill 链，与 ProTable 同款） -->
           <div class="min-h-0 flex-initial">
             <el-table ref="dataTable" :data="list" v-loading="listLoading" row-key="id" :row-class-name="rowClass" height="100%" @row-click="openDetail">
