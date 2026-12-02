@@ -907,15 +907,16 @@ useTableFit(dataTable, () => list.value)
           </div>
         </div>
         </template>
+        <!-- 加载文字为普通可见元素（不依赖 v-loading 淡入——快速返回时短暂只画空白）；
+             role=status 区域内文字即朗读内容，不另加 aria-label 重复 -->
         <div
           v-else-if="selectedType && listLoading"
-          v-loading="true"
-          element-loading-text="正在加载数据…"
-          class="al-data-loading"
+          class="al-data-loading flex items-center justify-center"
           role="status"
-          aria-label="正在加载数据"
           data-testid="al-data-loading"
-        />
+        >
+          <span class="text-sm text-gray-400">正在加载数据…</span>
+        </div>
       </el-card>
     </div>
 

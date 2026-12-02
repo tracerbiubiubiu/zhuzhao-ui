@@ -441,7 +441,11 @@ describe('无已确认行加载态展示（真实 EP 空态缺陷回归）', () 
     }
     // 修复后：加载态不挂载空表格（无「暂无数据」载体），给可见可读加载占位
     expect(tableVnode).toBeUndefined()
-    expect(findVNode(vnode, (v) => (v.props as Record<string, unknown> | undefined)?.['data-testid'] === 'al-data-loading')).toBeTruthy()
+    const placeholder = findVNode(vnode, (v) => (v.props as Record<string, unknown> | undefined)?.['data-testid'] === 'al-data-loading')
+    expect(placeholder).toBeTruthy()
+    expect((placeholder!.props as Record<string, unknown>).role).toBe('status')
+    // 占位必须有真实可见文字（父提交仅 v-loading 淡入——role=status 节点无文字，快速返回画空白）
+    expect(collectText(placeholder)).toContain('正在加载数据…')
     const texts = collectText(vnode)
     expect(texts).not.toContain('暂无数据')
     expect(texts).not.toContain('写入首条')
@@ -469,7 +473,10 @@ describe('无已确认行加载态展示（真实 EP 空态缺陷回归）', () 
     }
     // 本轮红线（1bf）：rowsScope 使空表仍挂载——加载时无行应只显示加载提示
     expect(tableVnode).toBeUndefined()
-    expect(findVNode(vnode, (v) => (v.props as Record<string, unknown> | undefined)?.['data-testid'] === 'al-data-loading')).toBeTruthy()
+    const placeholder = findVNode(vnode, (v) => (v.props as Record<string, unknown> | undefined)?.['data-testid'] === 'al-data-loading')
+    expect(placeholder).toBeTruthy()
+    expect((placeholder!.props as Record<string, unknown>).role).toBe('status')
+    expect(collectText(placeholder)).toContain('正在加载数据…')
     expect(collectText(vnode)).not.toContain('暂无数据')
     reloadRead.resolve({ list: [], page_size: 20, next_cursor: null })
     await settle()
