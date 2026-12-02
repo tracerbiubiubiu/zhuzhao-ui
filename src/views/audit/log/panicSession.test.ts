@@ -4,7 +4,7 @@ import source from './index.vue?raw'
 preparePage(source)
 function setup() {
   const api = { listPanicsApi: vi.fn() }
-  const { page, lifecycle } = setupPage(source, { '@/api/audit': api, 'element-plus': {}, '@/components/ProTable/index.vue': {}, '@/components/UserNameText/index.vue': {}, '@/components/FilterBar/index.vue': {} })
+  const { page, lifecycle } = setupPage(source, { '@/api/audit': api, 'element-plus': {}, 'vue-router': { useRoute: () => ({ path: '/audit' }) }, '@/components/ProTable/index.vue': {}, '@/components/UserNameText/index.vue': {}, '@/components/FilterBar/index.vue': {}, '@/common/auth': { isLoggedIn: () => true }, '@/common/auth/tokenStorage': { getSessionGeneration: () => 0, onSessionGenerationChange: () => () => {} }, '@/router/routePermission': { checkRoutePermission: () => ({ allow: true, degraded: false, reason: 'exempt' }) }, '@/store/modules/user': { useUserStore: () => ({ profile: null, permissions: [] }) } })
   return { page, api, lifecycle }
 }
 describe('Panic 分页读取', () => {

@@ -24,6 +24,10 @@
  *   description/dept/timeout_secs；action_id/trigger_type 上游无改口只读展示）；
  *   运行记录提交人空值渲染「系统定时」标签——cron 定时触发上游显式留空（设计如此，
  *   taskrunner cron.go「无用户参与」），手动提交经网关恒填 actor，空=系统归因
+ * - 2026-12-02 读取作用域批：runs/jobs 两表接 ProTable readScope（会话代次经既有代次观察
+ *   镜像响应式+主体+权限[+runs 过滤]；换代补读发出前现查激活/当前路由/会话/路由可达
+ *  （无 route: 码族降级放行），失效置 stale 恢复恰补一次，jobs 发出时复核 canManageJobs，
+ *   获权首挂不双读）
  */
 import { apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
@@ -31,7 +35,10 @@ import { computed, nextTick, onActivated, onDeactivated, onScopeDispose, onMount
 import { useRoute } from 'vue-router'
 import FilterBar from '@/components/FilterBar/index.vue'
 import { useAutoFilterRun, useTableFit } from '@vea/hooks'
-import { usePermission } from '@/common/auth'
+import { isLoggedIn, usePermission } from '@/common/auth'
+import { getSessionGeneration, onSessionGenerationChange } from '@/common/auth/tokenStorage'
+import { checkRoutePermission } from '@/router/routePermission'
+import { useUserStore } from '@/store/modules/user'
 import {
   ElAlert, ElBadge, ElButton, ElCard, ElDialog, ElForm, ElFormItem, ElInput, ElInputNumber,
   ElMessage, ElMessageBox, ElOption, ElSelect, ElSwitch, ElTabPane, ElTabs, ElTable,
@@ -56,6 +63,73 @@ const { hasPerm } = usePermission()
 /** 任务定义 Tab = /jobs* 数据面，B13 矩阵 admin 专属——无 task:manage 整个 Tab 不渲染
  *（此前仅按钮挂 v-permission，Tab 面板急切渲染仍对 operator/viewer 发 GET /jobs → 403 toast）*/
 const canManageJobs = computed(() => hasPerm('task:manage'))
+
+// 读取作用域（ticket 列表同款）：会话代次+主体+有效权限——任一维度变化即换范围，
+// ProTable 据此隔离等待/失败与旧数据；迟到回包不落新范围（契约见 ProTable/readScope.test.ts）。
+// 会话代次非反应式，且存在绕过 resetState 的 clearTokens 直调（请求层 401 终态兜底，
+// Pinia 未初始化分支仅清 token）——挂载型 UI 按既有接缝 onSessionGenerationChange 镜像为
+// 响应式（onScopeDispose 退订）：代次切换即失效旧范围、不误发无会话请求。
+const userStore = useUserStore()
+const permissionScope = computed(() => JSON.stringify([userStore.profile?.id, userStore.permissions]))
+const sessionGeneration = ref(getSessionGeneration())
+const stopGenerationWatch = onSessionGenerationChange(() => { sessionGeneration.value = getSessionGeneration() })
+onScopeDispose(stopGenerationWatch)
+const actorScope = () => [sessionGeneration.value, userStore.profile?.id, userStore.permissions]
+const jobsReadScope = computed(() => JSON.stringify([...actorScope()]))
+// 主动补读（换代 watcher 与 stale 激活补读）发出前现查：页激活、当前路由、会话仍有效
+// （clearTokens 直调可留旧 profile，凭 isLoggedIn 判断）与路由可达（checkRoutePermission：
+// 无 route: 码族降级放行）。任一失效不发出、保持 stale 留待恢复恰补一次；筛选/重置/详情
+// 刷新等既有用户入口不设门。排读成功即消 stale 并置 pending——同一调度批次只发一次，
+// 排队到发出间隙失效则置回 stale，避免同轮 watcher 与激活补读双发。
+let taskPageActive = false
+let runsScopeStale = false
+let jobsScopeStale = false
+let jobsMountedAtDeactivate = false
+let runsProactiveReadPending = false
+let runsPendingReadScope = ''
+let runsPendingWithJobs = false
+let runsCoveredScope = ''
+let runsScopeAtFilterEdit = ''
+function canProactiveRead(): boolean {
+  return taskPageActive
+    && route.path === '/tasks'
+    && isLoggedIn()
+    && checkRoutePermission({ path: '/tasks' }, userStore.permissions).allow
+}
+// 页面排程读统一出口（换代 watcher / 激活重放 / 深链 / 重置 / 水位跳转）：排队记快照作用域，
+// 发出前现查 canProactiveRead()——排队到发出间隙的离台/撤权/清会话不发出，置 stale 留待
+// 恢复恰补一次；排队后作用域已变则让位（新触发已接管该批读取，避免旧筛选/旧账户回调在
+// 新范围发读）。同快照重复排程合并为一次且并入 jobs 意图（先重置后换代不吞任务定义补读）；
+// 发出成功记 covered 作用域——防抖到点同范围让位（合并深链/重置显式读的防抖回声）。
+// 写后原位刷新（无 resetPage 语义）不走此门。
+function scheduleRunsRead(queuedScope: string, withJobs: boolean): void {
+  if (runsProactiveReadPending && runsPendingReadScope === queuedScope) {
+    runsPendingWithJobs = runsPendingWithJobs || withJobs
+    if (runsPendingWithJobs) jobsScopeStale = false
+    return
+  }
+  runsProactiveReadPending = true
+  runsPendingReadScope = queuedScope
+  runsPendingWithJobs = withJobs
+  runsScopeStale = false
+  if (runsPendingWithJobs) jobsScopeStale = false
+  void nextTick(() => {
+    const withJobsIntent = runsPendingWithJobs
+    runsProactiveReadPending = false
+    if (!canProactiveRead()) {
+      runsScopeStale = true
+      if (withJobsIntent) jobsScopeStale = true
+      return
+    }
+    if (runsReadScope.value !== queuedScope) return
+    runsCoveredScope = queuedScope
+    runsTableRef.value?.refresh({ resetPage: true })
+    if (withJobsIntent && canManageJobs.value) {
+      jobsTableRef.value?.refresh({ resetPage: true })
+      jobsScopeStale = false
+    }
+  })
+}
 
 // ─── 队列水位条（页首——排队/执行/失败/死信计数，30s 轮询；点击即按状态过滤）
 // 数据源=runs 端点按 status 各拉 total（零后端改动；语义=job_runs 表态，队列瞬时深度
@@ -87,50 +161,76 @@ function jumpWaterline(key: string) {
     fetchDead()
   } else {
     activeTab.value = 'runs'
-    runsTableRef.value?.refresh({ resetPage: true })
+    // 同 tick 改了 runsSearch.status（作用域入参）——经排程出口延至 nextTick，发出前现查
+    scheduleRunsRead(runsReadScope.value, false)
   }
 }
 
 onMounted(() => {
+  // 首次正常挂载不走 keep-alive activate（AppView :include 由 post watch 后置，mounted=1/activated=0）
+  // ——active 与真实挂载/销毁同步维护；水位探测与轮询语义不变
+  taskPageActive = true
   fetchWaterline()
   waterlineTimer = setInterval(fetchWaterline, 30_000)
   probeDead()
 })
 onUnmounted(() => {
+  // 实际销毁（含同路径轮换）：作废一切未发排程读
+  taskPageActive = false
   if (waterlineTimer) clearInterval(waterlineTimer)
 })
 
 // ─── Tab1 运行记录（offset+total——ProTable）───
 const runsTableRef = ref<InstanceType<typeof ProTable>>()
 const route = useRoute()
-// 深链 /tasks?mine=1（首页「我提交的任务」入口）预置只看筛选；re-activate 时同口径重放
+// 深链 /tasks?mine=1（首页「我提交的任务」入口）预置只看筛选；重放仅在真实离台后的复访
+// 发生（runsRevisit 于 onDeactivated 置真）——首访（mount-only 或 mount+activate）都靠初始
+// 化参数与 ProTable immediate 恰一次，不重放（避免首访双读）
 const runsSearch = reactive({ seq: '', request_id: '', action: '', status: '', mine: route.query.mine === '1' })
-let openedRuns = false
+let runsRevisit = false
 onActivated(() => {
-  if (openedRuns && route.path === '/tasks' && route.query.mine === '1') {
+  taskPageActive = true
+  const deepLinkMine = runsRevisit && route.path === '/tasks' && route.query.mine === '1'
+  if (deepLinkMine) {
     activeTab.value = 'runs'
     Object.assign(runsSearch, { seq: '', request_id: '', action: '', status: '', mine: true })
-    void nextTick(() => runsTableRef.value?.refresh({ resetPage: true }))
   }
-  openedRuns = true
+  if (deepLinkMine || runsScopeStale) {
+    scheduleRunsRead(runsReadScope.value, runsScopeStale && jobsScopeStale && jobsMountedAtDeactivate)
+  }
 })
 
+// runs 过滤条件抽 computed：fetcher 与 runsReadScope 同源（条件即作用域的一部分）
+const runsFilters = computed(() => ({
+  ...(/^\d+$/.test(runsSearch.seq) ? { id: runsSearch.seq } : {}),
+  ...(runsSearch.request_id ? { request_id: runsSearch.request_id } : {}),
+  ...(runsSearch.action ? { action: runsSearch.action } : {}),
+  ...(runsSearch.status ? { status: runsSearch.status } : {}),
+  ...(runsSearch.mine ? { submitted_by: 'me' as const } : {}),
+}))
+const runsReadScope = computed(() => JSON.stringify([...actorScope(), runsFilters.value]))
+// 防抖去重只作用于同一段实际作用域：作用域一变即清 covered——重入同值作用域必须重读
+//（ProTable 每次真实作用域变化都同步清上次读数）。记录筛选变更时的会话及有效作用域，
+// 过时防抖不得以新账号借发（页面内最小调度，不改共享 hook）
+watch(runsReadScope, () => { runsCoveredScope = '' })
+watch(runsSearch, () => { runsScopeAtFilterEdit = runsReadScope.value })
+
 function fetchRuns(params: { page: number; page_size: number }) {
-  return listRunsApi({
-    page: params.page,
-    page_size: params.page_size,
-    ...(/^\d+$/.test(runsSearch.seq) ? { id: runsSearch.seq } : {}),
-    ...(runsSearch.request_id ? { request_id: runsSearch.request_id } : {}),
-    ...(runsSearch.action ? { action: runsSearch.action } : {}),
-    ...(runsSearch.status ? { status: runsSearch.status } : {}),
-    ...(runsSearch.mine ? { submitted_by: 'me' as const } : {}),
-  })
+  return listRunsApi({ ...params, ...runsFilters.value })
 }
 
-// 筛选即时生效（筛选栏配方触发口径：runsSearch 全控件变更即查，文本防抖 300ms 收敛）
+// 筛选即时生效（筛选栏配方触发口径：runsSearch 全控件变更即查，文本防抖 300ms 收敛）。
+// 防抖到点现查：离台/失效不后台发读（置 stale，恢复激活按有效条件恰补一次）；显式排程读
+// 已覆盖同一作用域时让位（合并深链/重置显式读的防抖回声，见 runsCoveredScope）
 useAutoFilterRun(
   () => ({ ...runsSearch }),
-  () => runsTableRef.value?.refresh({ resetPage: true }),
+  () => {
+    if (!canProactiveRead()) { runsScopeStale = true; return }
+    if (runsReadScope.value !== runsScopeAtFilterEdit) return // 会话/作用域已变的过时防抖：不以新账号借发
+    if (runsReadScope.value === runsCoveredScope) return
+    runsCoveredScope = runsReadScope.value
+    runsTableRef.value?.refresh({ resetPage: true })
+  },
 )
 
 // 重置=清空筛选回首页（筛选栏配方「查询钮移除、重置保留」——与 audit/ticket/user 三页同款）
@@ -140,7 +240,9 @@ function onResetRuns() {
   runsSearch.action = ''
   runsSearch.status = ''
   runsSearch.mine = false
-  runsTableRef.value?.refresh({ resetPage: true })
+  // 同 tick 清了过滤（作用域入参）——经排程出口延至 nextTick：发出前现查，排队后离页/
+  // 失效不后台发读（恢复激活恰补一次），作用域已变让位
+  scheduleRunsRead(runsReadScope.value, false)
 }
 
 function statusInfo(s: string) {
@@ -170,7 +272,12 @@ const detailTarget = ref('')
 let detailSeq = 0
 watch(detailVisible, visible => { if (!visible) detailSeq++ }, { flush: 'sync' })
 function pauseDetail() { detailSeq++; detailVisible.value = false }
-onDeactivated(pauseDetail)
+onDeactivated(() => {
+  pauseDetail()
+  taskPageActive = false
+  runsRevisit = true
+  jobsMountedAtDeactivate = !!jobsTableRef.value
+})
 onScopeDispose(pauseDetail)
 async function openDetail(row: Pick<TaskRunRow, 'task_id'>) {
   const seq = ++detailSeq
@@ -277,6 +384,22 @@ async function probeDead() {
 
 // ─── Tab3 任务定义（offset+total——ProTable；写挂 task:manage）───
 const jobsTableRef = ref<InstanceType<typeof ProTable>>()
+
+// 主体/权限换代补读：默认 pre flush 把 resetState/loadSession 同 tick 的 profile+permissions
+// 双写合并为一轮恰一次；经排程出口发出（现查 + 快照让位 + 单批合并）。jobs 请求时显式复用
+// canManageJobs 门（撤权即零 /jobs 读，不依赖 v-if 卸载时序）；jobsMounted 捕获于渲染前，
+// 获权首挂的 immediate 首查已覆盖，watcher 不补（防同操作双读）。
+watch(permissionScope, () => {
+  const jobsMounted = !!jobsTableRef.value
+  if (!canProactiveRead()) {
+    // 身份/权限上下文变化被门挡下：runs 与 jobs 的补读意图都保留（恢复后各自按最新有效
+    // 作用域出发，互不借发）
+    runsScopeStale = true
+    jobsScopeStale = true
+    return
+  }
+  scheduleRunsRead(runsReadScope.value, jobsMounted)
+})
 
 function fetchJobs(params: { page: number; page_size: number }) {
   return listJobsApi({ page: params.page, page_size: params.page_size })
@@ -606,7 +729,7 @@ useTableFit(deadTable, () => deadList.value)
       <el-tabs v-model="activeTab" class="fill-tabs">
         <!-- ── Tab1 运行记录 ── -->
         <el-tab-pane label="运行记录" name="runs">
-          <ProTable ref="runsTableRef" :columns="runColumns" :fetcher="fetchRuns" fill>
+          <ProTable ref="runsTableRef" :columns="runColumns" :fetcher="fetchRuns" :read-scope="runsReadScope" fill>
             <template #toolbar>
               <div>
                 <el-button v-permission="'task:submit'" type="primary" @click="openSubmit">提交任务</el-button>
@@ -669,7 +792,7 @@ useTableFit(deadTable, () => deadList.value)
 
         <!-- ── Tab2 任务定义（B13：/jobs* admin 专属——无 task:manage 整 Tab 隐藏） ── -->
         <el-tab-pane v-if="canManageJobs" label="任务定义" name="jobs">
-          <ProTable ref="jobsTableRef" :columns="jobColumns" :fetcher="fetchJobs" fill>
+          <ProTable ref="jobsTableRef" :columns="jobColumns" :fetcher="fetchJobs" :read-scope="jobsReadScope" fill>
             <template #toolbar>
               <div>
                 <el-button v-permission="'task:manage'" type="primary" @click="openCreateJob">新建任务</el-button>
