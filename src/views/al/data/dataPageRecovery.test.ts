@@ -1,4 +1,6 @@
 import * as vue from 'vue'
+import { renderToString } from 'vue/server-renderer'
+import { ElConfigProvider, ElTable } from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
 import type { AlCursor, AlDataDoc, AlFieldDef, AlTypeDef } from '@/api/al'
 import { checkRoutePermission } from '@/router/routePermission'
@@ -54,7 +56,7 @@ const READ_PERMS = ['route:/al/data', 'route:/home', 'activelist:data:read', 'ac
 // 编译并执行真实页面 setup；仅替换网络、路由、会话和渲染依赖，保留 Vue 状态与页面提交逻辑。
 // routePermission 用仓内真实模块（纯函数，单语义不镜像）。模板组件按 setup 绑定解析，
 // 夹具须提供同名占位才能物化模板 VNode。
-async function setup({ perms = READ_PERMS, listAlDataApi }: { perms?: string[]; listAlDataApi?: ReturnType<typeof vi.fn> } = {}) {
+async function setup({ perms = READ_PERMS, listAlDataApi, realElTable }: { perms?: string[]; listAlDataApi?: ReturnType<typeof vi.fn>; realElTable?: boolean } = {}) {
   const userStore = vue.reactive<{ profile: { id: string } | null; permissions: string[] }>({
     profile: { id: 'u1' }, permissions: [...perms],
   })
@@ -79,6 +81,7 @@ async function setup({ perms = READ_PERMS, listAlDataApi }: { perms?: string[]; 
     ElDialog: {}, ElDrawer: {}, ElEmpty: {}, ElForm: {}, ElFormItem: {}, ElInput: {}, ElInputNumber: {},
     ElOption: {}, ElSelect: {}, ElTable: {}, ElTableColumn: {}, ElTag: {},
   }
+  if (realElTable) components.ElTable = ElTable // 仅目标组件给真实实现（SSR 实际执行 EP 空态）
   const libs: Record<string, unknown> = {
     'element-plus': { ElMessage: messages, ElMessageBox: { confirm }, ...components },
     'vue-router': { useRouter: () => ({}) },
@@ -419,27 +422,56 @@ describe('AL 数据页请求参数即作用域（防混合请求）', () => {
 })
 
 describe('无已确认行加载态展示（真实 EP 空态缺陷回归）', () => {
-  it('无已确认行且加载中：不挂载空表格（EP 默认空态文字「暂无数据」透过遮罩可见的载体），给可见加载状态', async () => {
-    // 真实文字来源：Element Plus zh-cn locale el.table.emptyText
-    expect(zhCn.el.table.emptyText).toBe('暂无数据')
+  it('无已确认行且加载中（真实 EP SSR）：页面实际表格节点渲染「暂无数据」；修复后不挂载表格并给加载占位', async () => {
     // 首读即在途（setup 的 watch 首读消费 deferred）——真「无已确认行」加载态
     const loadingRead = deferred<ListResult>()
-    const { page, components } = await setup({ listAlDataApi: vi.fn().mockReturnValueOnce(loadingRead.promise) })
+    const { page } = await setup({ listAlDataApi: vi.fn().mockReturnValueOnce(loadingRead.promise), realElTable: true })
     expect(page.listLoading.value).toBe(true)
     expect(page.list.value).toEqual([])
     const vnode = renderPage(source, page)
-    // 父提交红线：空 el-table 挂载（data 为空）——EP 内部渲染 zhCn.el.table.emptyText 透过遮罩可见
-    const loadingTable = findVNode(vnode, (v) => v.type === components.ElTable)
-    if (loadingTable) {
-      expect((loadingTable.props as { data?: unknown[] }).data).toEqual([])
+    const tableVnode = findVNode(vnode, (v) => v.type === ElTable)
+    if (tableVnode) {
+      // 真实执行：Element Plus SSR 渲染页面实际表格节点（ElConfigProvider 注入真实 zh-cn locale）
+      expect((tableVnode.props as { data?: unknown[] }).data).toEqual([])
+      const html = await renderToString(vue.createSSRApp({
+        render: () => vue.h(ElConfigProvider, { locale: zhCn }, () => tableVnode),
+      }))
+      expect(html).toContain('el-table__empty-text')
+      expect(html).toContain('暂无数据')
     }
-    expect(loadingTable).toBeUndefined()
-    // 加载态承载：可见可读的 status 占位（父提交此处不存在）
+    // 修复后：加载态不挂载空表格（无「暂无数据」载体），给可见可读加载占位
+    expect(tableVnode).toBeUndefined()
     expect(findVNode(vnode, (v) => (v.props as Record<string, unknown> | undefined)?.['data-testid'] === 'al-data-loading')).toBeTruthy()
     const texts = collectText(vnode)
     expect(texts).not.toContain('暂无数据')
     expect(texts).not.toContain('写入首条')
     loadingRead.resolve({ list: [], page_size: 20, next_cursor: null })
+    await settle()
+  })
+
+  it('已确认空集再刷新：加载时只显示加载提示，不挂载空表格透出「暂无数据」', async () => {
+    const { page, api } = await setup({ realElTable: true })
+    api.listAlDataApi.mockResolvedValueOnce({ list: [], page_size: 20, next_cursor: null })
+    await page.refresh()
+    // 已确认空集（rowsScope 立、零行）→ 再刷新在途
+    const reloadRead = deferred<ListResult>()
+    api.listAlDataApi.mockReturnValueOnce(reloadRead.promise)
+    void page.refresh()
+    await settle()
+    expect(page.listLoading.value).toBe(true)
+    const vnode = renderPage(source, page)
+    const tableVnode = findVNode(vnode, (v) => v.type === ElTable)
+    if (tableVnode) {
+      const html = await renderToString(vue.createSSRApp({
+        render: () => vue.h(ElConfigProvider, { locale: zhCn }, () => tableVnode),
+      }))
+      expect(html).toContain('暂无数据')
+    }
+    // 本轮红线（1bf）：rowsScope 使空表仍挂载——加载时无行应只显示加载提示
+    expect(tableVnode).toBeUndefined()
+    expect(findVNode(vnode, (v) => (v.props as Record<string, unknown> | undefined)?.['data-testid'] === 'al-data-loading')).toBeTruthy()
+    expect(collectText(vnode)).not.toContain('暂无数据')
+    reloadRead.resolve({ list: [], page_size: 20, next_cursor: null })
     await settle()
   })
 

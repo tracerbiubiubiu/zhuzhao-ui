@@ -25,8 +25,9 @@
  *   只重读一次；登记随实例释放，未接入路由保持原 /redirect 分支
  * - 2026-12-03 生效读快照（issuedScope）：发起即替换、成败不变——首读失败页的页签
  *   刷新/翻页/返回仍沿已生效类型/筛选/游标整体，不回退未生效草稿；换号/撤权清空
- * - 2026-12-03 无已确认行（rowsScope 未立）的加载态不挂载空表格（EP 默认空态文字
- *   「暂无数据」透过遮罩可见），改给明确加载状态；成功空集/有行/失败展示不变
+ * - 2026-12-03 加载时无行（含无已确认行与已确认空集再刷新）不挂载空表格（EP 默认
+ *   空态文字「暂无数据」透过遮罩可见），只显示明确加载状态；成功空集/有行/失败
+ *   展示不变
  */
 import { apiErrorBody, apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
@@ -862,10 +863,10 @@ useTableFit(dataTable, () => list.value)
         <el-empty v-if="selectedType && rowsScope && !listLoading && !listError && !list.length" description="暂无数据">
           <el-button v-if="!isDeprecated" v-permission="'activelist:data:write'" type="primary" @click="openCreate">写入首条</el-button>
         </el-empty>
-        <!-- 无已确认行（rowsScope 未立）的加载态不挂载空表格：EP 空表格默认渲染
-             locale el.table.emptyText「暂无数据」且透过加载遮罩可见——改给明确
-             可见可读的加载状态（有已确认行/已确认空集的加载保持原表格展示） -->
-        <template v-else-if="selectedType && (list.length || rowsScope)">
+        <!-- 加载时无行（含已确认空集再刷新）只显示加载提示，不挂载空表格：EP 空表格
+             默认渲染 locale el.table.emptyText「暂无数据」且透过加载遮罩可见；
+             确实存在旧行的表格与成功空集提示/首条写、失败重试保持原展示 -->
+        <template v-else-if="selectedType && list.length">
           <!-- min-h-0 flex-1 + height 100%：表格吃满剩余视口内部滚动（fill 链，与 ProTable 同款） -->
           <div class="min-h-0 flex-initial">
             <el-table ref="dataTable" :data="list" v-loading="listLoading" row-key="id" :row-class-name="rowClass" height="100%" @row-click="openDetail">
