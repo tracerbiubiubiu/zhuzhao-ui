@@ -17,7 +17,9 @@
  *   真暂态（网络/5xx/401 续期抖动）才保留；换类型/有效筛选/页号先清旧行与作用域，
  *   翻页/刷新收敛到生效条件防混合请求，防抖期间迟到旧响应不回填。行作用域=类型+
  *   实际发送参数+会话三维快照（会话代次/主体/路由读权，task/list readScope 同款现行
- *   信号）——换代即清旧行与旧详情引用并失效在途，撤权不补发新读
+ *   信号）——换代即清旧行与旧详情引用并失效在途，撤权不补发新读。读发送/采用前校验
+ *   会话+读权（撤权/换代作废排队中的旧筛选防抖与迟到回包），失效清行后空态须有已
+ *   成功读取（rowsScope）才显示，不以「暂无数据」冒充成功空集
  */
 import { apiErrorBody, apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
@@ -35,7 +37,7 @@ import {
   listAlTypesApi, restoreAlDataApi, updateAlDataApi,
   type AlCursor, type AlDataDoc, type AlFieldDef, type AlTypeDef,
 } from '@/api/al'
-import { getSessionGeneration, onSessionGenerationChange } from '@/common/auth/tokenStorage'
+import { getSessionGeneration, isLoggedIn, onSessionGenerationChange } from '@/common/auth/tokenStorage'
 import { checkRoutePermission } from '@/router/routePermission'
 import { useUserStore } from '@/store/modules/user'
 import { popCursor, pushCursor, resetCursor } from './cursorPager'
@@ -152,7 +154,7 @@ let fetchSeq = 0
 /** replay=失败重试的重放读取：请求即当前生效范围的原样重发，采纳只受 seq 守卫
  *  （任何应用域变化都经 fetchPage 触发 seq 递增，迟到重放自动弃置）——防抖草稿不参与。 */
 async function fetchWithParams(type: string, params: Record<string, unknown>, replay = false) {
-  if (!type) return
+  if (!type || !readContextValid()) return // 撤权/会话失效后不发读——排队中的旧筛选防抖到点同样拦下
   const seq = ++fetchSeq
   const reqScope: ListRowsScope = { type, params, session: currentSessionScope() }
   const retryingRows = sameRowsScope(reqScope, rowsScope.value)
@@ -168,6 +170,7 @@ async function fetchWithParams(type: string, params: Record<string, unknown>, re
   try {
     const res = await listAlDataApi(type, params)
     if (seq !== fetchSeq) return // 已有更新请求在途——弃置过期响应
+    if (!readContextValid()) return // 发起→回包间隙撤权/换代（watcher 已 bump seq，此处兜底）不得落位
     if (!replay && !sameRowsScope(reqScope, currentLiveScope())) return // 发起后防抖期间筛选已改——响应不代表当前有效范围
     list.value = res.list
     pageSize.value = res.page_size
@@ -655,6 +658,7 @@ function openDetail(row: AlDataDoc) {
 function invalidatePageTarget() {
   ++pageGeneration
   ++fetchSeq
+  clearTimeout(filtTimer) // 撤销排队中的旧筛选防抖——离台/卸载/切上下文后到点不得发读
   listLoading.value = false
   invalidateForm()
   formVisible.value = false
@@ -674,6 +678,10 @@ const sessionGeneration = ref(getSessionGeneration())
 const stopGenerationWatch = onSessionGenerationChange(() => { sessionGeneration.value = getSessionGeneration() })
 onScopeDispose(stopGenerationWatch)
 const canReadAlData = computed(() => checkRoutePermission({ path: '/al/data' }, userStore.permissions).allow)
+/** 读发送与采用前提（task 页 canProactiveRead 同款现行判定）：会话有效且路由读权仍在 */
+function readContextValid(): boolean {
+  return isLoggedIn() && canReadAlData.value
+}
 function currentSessionScope(): string {
   return JSON.stringify([sessionGeneration.value, userStore.profile?.id, canReadAlData.value])
 }
@@ -819,7 +827,7 @@ useTableFit(dataTable, () => list.value)
           <el-tag v-if="listStale" size="small" type="warning" data-testid="al-data-stale">旧数据</el-tag>
           <el-button size="small" @click="retryList">重试</el-button>
         </el-alert>
-        <el-empty v-if="selectedType && !listLoading && !listError && !list.length" description="暂无数据">
+        <el-empty v-if="selectedType && rowsScope && !listLoading && !listError && !list.length" description="暂无数据">
           <el-button v-if="!isDeprecated" v-permission="'activelist:data:write'" type="primary" @click="openCreate">写入首条</el-button>
         </el-empty>
         <template v-else-if="selectedType && (list.length || !listError)">

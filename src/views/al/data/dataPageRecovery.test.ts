@@ -58,6 +58,7 @@ async function setup({ perms = READ_PERMS, listAlDataApi }: { perms?: string[]; 
     profile: { id: 'u1' }, permissions: [...perms],
   })
   const gens = { value: 7, listeners: new Set<() => void>() }
+  const tokens = { valid: true } // 会话在位（setTokens/clearTokens 与代次独立：换代后重新登录即恢复）
   const api = {
     listAlTypesApi: vi.fn(),
     listAlDataApi: listAlDataApi ?? vi.fn().mockResolvedValue({ list: [], page_size: 20, next_cursor: null }),
@@ -86,6 +87,7 @@ async function setup({ perms = READ_PERMS, listAlDataApi }: { perms?: string[]; 
     './cursorPager': cursorPager,
     '@/common/auth/tokenStorage': {
       getSessionGeneration: () => gens.value,
+      isLoggedIn: () => tokens.valid,
       onSessionGenerationChange: (fn: () => void) => {
         gens.listeners.add(fn)
         return () => gens.listeners.delete(fn)
@@ -102,7 +104,7 @@ async function setup({ perms = READ_PERMS, listAlDataApi }: { perms?: string[]; 
     gens.value = v
     for (const fn of [...gens.listeners]) fn()
   }
-  return { page, api, messages, userStore, bumpGeneration, activate: () => lifecycle.activate(), components }
+  return { page, api, messages, userStore, tokens, bumpGeneration, activate: () => lifecycle.activate(), deactivate: () => lifecycle.deactivate(), components }
 }
 
 /** 物化模板 VNode 子树（行级 slot 以合成 { row } 作用域展开，异常跳过）后按谓词取节点 */
@@ -388,7 +390,7 @@ describe('AL 数据页请求参数即作用域（防混合请求）', () => {
 
 describe('AL 数据页读取作用域（会话代次/主体/路由读权）', () => {
   it('同类型同筛选下账号切换（会话换代）：旧行与旧详情立即清空，旧在途回包不得采用；新会话经正常入口可读', async () => {
-    const { page, api, userStore, bumpGeneration } = await setup()
+    const { page, api, userStore, tokens, bumpGeneration } = await setup()
     api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
     await page.refresh()
     page.openDetail(page.list.value[0])
@@ -397,8 +399,9 @@ describe('AL 数据页读取作用域（会话代次/主体/路由读权）', ()
     const late = deferred<ListResult>()
     api.listAlDataApi.mockReturnValueOnce(late.promise)
     const inflight = page.refresh()
-    // 账号切换：会话拆除换代 + 新主体经正常登录载入
+    // 账号切换：会话拆除换代（暂未登录）→ 新主体经正常登录载入
     bumpGeneration(8)
+    tokens.valid = false
     userStore.profile = { id: 'u2' }
     await vue.nextTick()
     // 父提交红线：无换代监听，旧行与旧详情原样挂着
@@ -411,7 +414,8 @@ describe('AL 数据页读取作用域（会话代次/主体/路由读权）', ()
     await settle()
     await inflight
     expect(page.list.value).toEqual([])
-    // 新会话经正常入口（刷新）仍可成功读
+    // 新会话登录完成后经正常入口（刷新）仍可成功读
+    tokens.valid = true
     api.listAlDataApi.mockClear().mockResolvedValueOnce({ list: [row('9')], page_size: 20, next_cursor: null })
     await page.refresh()
     expect(page.list.value.map((r) => r.id)).toEqual(['9'])
@@ -440,6 +444,63 @@ describe('AL 数据页读取作用域（会话代次/主体/路由读权）', ()
     await settle()
     expect(page.list.value.map((r) => r.id)).toEqual(['8'])
     expect(api.listAlDataApi).toHaveBeenCalledTimes(1) // 恢复后经正常入口重读，仍无自动补读
+  })
+
+  it('撤权后排队中的筛选防抖到点不发读：迟到成功回包不回填，也不以「暂无数据」冒充空集', async () => {
+    vi.useFakeTimers()
+    const { page, api, userStore, components } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    expect(page.list.value).toHaveLength(1)
+    // 输入启动 300ms 防抖（尚未发出）
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('late')], page_size: 20, next_cursor: null })
+    page.filt.q = '撤权后草稿'
+    page.scheduleFiltFetch()
+    // 撤权：sync 清行，防抖取消
+    userStore.permissions = ['route:/home', 'activelist:data:read', 'activelist:data:write']
+    await vue.nextTick()
+    expect(page.list.value).toEqual([])
+    // 父提交红线：撤权清行后无已成功请求期间，「暂无数据」冒充成功空集
+    expect(findVNode(renderPage(source, page), (v) => v.type === components.ElEmpty && (v.props as { description?: string } | undefined)?.description === '暂无数据')).toBeUndefined()
+    // 推进定时器：撤后不得发读；即便合成成功回包也不得回填
+    vi.advanceTimersByTime(300)
+    await settle()
+    expect(api.listAlDataApi).toHaveBeenCalledTimes(2) // 首读+刷新；撤后防抖未发（父红：3 次且回填）
+    expect(page.list.value).toEqual([])
+  })
+
+  it('会话换代（clearTokens 同源）后排队中的筛选防抖到点不发读，迟到回包不回填', async () => {
+    vi.useFakeTimers()
+    const { page, api, tokens, bumpGeneration } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    expect(page.list.value).toHaveLength(1)
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('late2')], page_size: 20, next_cursor: null })
+    page.filt.q = '换代后草稿'
+    page.scheduleFiltFetch()
+    bumpGeneration(8)
+    tokens.valid = false
+    await vue.nextTick()
+    expect(page.list.value).toEqual([])
+    vi.advanceTimersByTime(300)
+    await settle()
+    expect(api.listAlDataApi).toHaveBeenCalledTimes(2) // 父红：换代后防抖仍发读并回填
+    expect(page.list.value).toEqual([])
+  })
+
+  it('keep-alive 离台取消已排队的筛选防抖；同身份返回旧行保留', async () => {
+    vi.useFakeTimers()
+    const { page, api, deactivate } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    expect(page.list.value).toHaveLength(1)
+    page.filt.q = '离台草稿'
+    page.scheduleFiltFetch()
+    deactivate()
+    vi.advanceTimersByTime(300)
+    await settle()
+    expect(api.listAlDataApi).toHaveBeenCalledTimes(2) // 父红：离台后排队防抖仍发读
+    expect(page.list.value.map((r) => r.id)).toEqual(['1']) // 同身份返回保留旧行语义不变
   })
 })
 

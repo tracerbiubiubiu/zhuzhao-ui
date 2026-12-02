@@ -80,7 +80,7 @@ async function setup(schema = fields) {
     '@/api/al': api,
     '@/utils/datetime': {},
     './cursorPager': cursorPager,
-    '@/common/auth/tokenStorage': { getSessionGeneration: () => 1, onSessionGenerationChange: () => () => {} },
+    '@/common/auth/tokenStorage': { getSessionGeneration: () => 1, isLoggedIn: () => true, onSessionGenerationChange: () => () => {} },
     '@/store/modules/user': { useUserStore: () => ({ profile: { id: 'synthetic' }, permissions: ['activelist:data:read'] }) },
     '@/router/routePermission': { checkRoutePermission },
   }

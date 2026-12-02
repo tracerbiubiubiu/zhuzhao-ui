@@ -12,7 +12,7 @@ import { checkRoutePermission } from '@/router/routePermission'
 
 // al 数据页 setup 现依赖会话/主体/路由读权信号（task/list readScope 同款）——静态同登录夹具
 const alSessionLibs = {
-  '@/common/auth/tokenStorage': { getSessionGeneration: () => 1, onSessionGenerationChange: () => () => {} },
+  '@/common/auth/tokenStorage': { getSessionGeneration: () => 1, isLoggedIn: () => true, onSessionGenerationChange: () => () => {} },
   '@/store/modules/user': { useUserStore: () => ({ profile: { id: 'synthetic' }, permissions: ['activelist:data:read'] }) },
   '@/router/routePermission': { checkRoutePermission },
 };
