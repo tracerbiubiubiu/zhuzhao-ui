@@ -1,6 +1,6 @@
 import * as vue from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import { preparePage, renderPage, settle, setupPage } from '@/test/sfcHarness'
+import { deferred, preparePage, renderPage, settle, setupPage } from '@/test/sfcHarness'
 import tagsViewSource from './index.vue?raw'
 import { HOME_PATH } from '@/router/routes'
 import * as tagsViewHelper from './helper'
@@ -41,6 +41,7 @@ function row(id: string): AlDataDoc {
 function boundary(at: string): AlCursor {
   return { after_created_at: at, after_id: '1' }
 }
+type ListResult = { list: AlDataDoc[]; page_size: number; next_cursor: AlCursor | null }
 // 最小注册表夹具（两侧共用同一 Map——页面登记侧与 TagsView 查询侧打通）
 const hooks = new Map<string, () => void | Promise<void>>()
 const tagRefreshLib = {
@@ -66,11 +67,16 @@ async function setupAlPage() {
   }
   const definition: AlTypeDef = { type_name: 'match_2', fields: [...fields], status: 'active', version: 1, created_at: '', updated_at: '' }
   const messages = { success: vi.fn(), info: vi.fn(), error: vi.fn(), warning: vi.fn() }
+  const components: Record<string, unknown> = {
+    ElAlert: {}, ElButton: {}, ElCard: {}, ElCheckbox: {}, ElDescriptions: {}, ElDescriptionsItem: {},
+    ElDialog: {}, ElDrawer: {}, ElEmpty: {}, ElForm: {}, ElFormItem: {}, ElInput: {}, ElInputNumber: {},
+    ElOption: {}, ElSelect: {}, ElTable: {}, ElTableColumn: {}, ElTag: {},
+  }
   const confirm = vi.fn().mockResolvedValue(undefined)
   const typesQuery = { data: vue.ref<{ list: AlTypeDef[]; total: number }>({ list: [definition], total: 1 }), error: vue.ref<unknown>(null), isLoading: vue.ref(false) }
   const userStore = vue.reactive({ profile: { id: 'u1' }, permissions: ['route:/al/data'] })
   const libs: Record<string, unknown> = {
-    'element-plus': { ElMessage: messages, ElMessageBox: { confirm } },
+    'element-plus': { ElMessage: messages, ElMessageBox: { confirm }, ...components },
     'vue-router': { useRouter: () => ({}) },
     '@tanstack/vue-query': { useQuery: () => typesQuery },
     '@vea/hooks': { useTableFit() {} },
@@ -85,7 +91,7 @@ async function setupAlPage() {
   page.selectedType.value = 'match_2'
   await vue.nextTick()
   await settle()
-  return { page, api, confirm }
+  return { page, api, confirm, components }
 }
 
 type TagViewLite = { path: string; fullPath: string; name?: string; query: Record<string, unknown>; hash: string; affix: boolean }
@@ -143,6 +149,23 @@ function findVNode(root: unknown, match: (v: { type?: unknown; props?: Record<st
 }
 const reloadButton = (vnode: unknown) =>
   findVNode(vnode, (v) => v.type === 'button' && (v.props as Record<string, unknown> | undefined)?.['aria-label'] === 'common.reload')
+/** 节点自身或默认 slot 文本（模板文本编译为 text vnode；组件内容在 slot 函数里） */
+function hasText(text: string) {
+  return (v: { children?: unknown }) => {
+    if (Array.isArray(v.children) && (v.children as unknown[]).some((c) => typeof c === 'string' && c === text)) return true
+    if (v.children && typeof v.children === 'object' && !Array.isArray(v.children)) {
+      for (const [name, slot] of Object.entries(v.children as Record<string, unknown>)) {
+        if (name === '_' || typeof slot !== 'function') continue
+        let out: unknown
+        try { out = (slot as (scope?: unknown) => unknown)({ row: {} }) } catch { continue }
+        const flat = Array.isArray(out) ? (out as unknown[]) : [out]
+        if (flat.some((c) => typeof c === 'string' && c === text)) return true
+        if (flat.some((c) => typeof c === 'object' && c !== null && (c as { children?: unknown }).children === text)) return true
+      }
+    }
+    return false
+  }
+}
 const alDataTag: TagViewLite = { path: '/al/data', fullPath: '/al/data', name: 'al_data', query: {}, hash: '', affix: false }
 
 describe('页签「重新加载」按钮 → 活动数据页页内刷新（真实按钮绑定）', () => {
@@ -180,7 +203,7 @@ describe('页签「重新加载」按钮 → 活动数据页页内刷新（真�
   })
 
   it('重新加载暂态失败保留旧行标旧数据，页内重试两次读参数完全相同且不重放已完成写', async () => {
-    const { page, api } = await setupAlPage()
+    const { page, api, components } = await setupAlPage()
     api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
     await page.refresh()
     // 已绿场景回环：一次删除写成功，写后回读首页
@@ -201,15 +224,65 @@ describe('页签「重新加载」按钮 → 活动数据页页内刷新（真�
     expect(page.listError.value).toContain('合成刷新故障')
     expect(tagsViewStore.removeCachedView).not.toHaveBeenCalled()
     expect(router.replace).not.toHaveBeenCalled()
-    // 页内重试：与失败读取参数/游标完全相同；已完成写不被重放
+    // 页内重试（真实模板重试按钮）：与失败读取参数完全相同；已完成写不被重放
     const failedParams = api.listAlDataApi.mock.lastCall?.[1]
     api.listAlDataApi.mockClear().mockResolvedValueOnce({ list: [row('1c')], page_size: 20, next_cursor: null })
-    await page.retryList()
+    const retryButton = findVNode(renderPage(alSource, page), (v) => v.type === components.ElButton && hasText('重试')(v))
+    expect(retryButton).toBeTruthy()
+    await (retryButton!.props as { onClick: () => Promise<void> }).onClick()
+    await settle()
     expect(api.listAlDataApi).toHaveBeenCalledTimes(1)
     expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual(failedParams)
     expect(failedParams).toEqual({ page_size: 20, include_deleted: true })
     expect(page.list.value.map((r) => r.id)).toEqual(['1c'])
     expect(api.deleteAlDataApi).toHaveBeenCalledTimes(1)
+  })
+
+  it('已生效筛选第 2 页+未生效草稿：页签刷新暂态失败标旧数据，模板重试按原读重发；新筛选生效后旧回包不采纳', async () => {
+    vi.useFakeTimers()
+    const { page, api, components } = await setupAlPage()
+    // 已生效筛选 → 第 1 页 → 第 2 页
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1'), row('2')], page_size: 20, next_cursor: boundary('t1') })
+    page.filt.q = 'match_2'
+    page.scheduleFiltFetch()
+    vi.advanceTimersByTime(300)
+    await settle()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('3')], page_size: 20, next_cursor: null })
+    page.goNext()
+    await settle()
+    expect(page.page.value).toBe(2)
+    // 改草稿（防抖未到，尚未生效）后点页签刷新按钮
+    page.filt.q = '新草稿'
+    page.scheduleFiltFetch()
+    const { tagsViewStore, page: tagsPage } = setupTagsView('/al/data')
+    tagsViewStore.visitedViews = [alDataTag]
+    api.listAlDataApi.mockClear().mockRejectedValueOnce(httpError(503, '合成刷新故障'))
+    const button = reloadButton(renderPage(tagsViewSource, tagsPage))
+    await (button!.props as { onClick: () => Promise<void> }).onClick()
+    await settle()
+    // 父提交红线：非 replay 回包被可见草稿守卫静默丢弃——旧行无「旧数据」标记、无重试入口
+    expect(page.list.value.map((r) => r.id)).toEqual(['3'])
+    expect(page.listStale.value).toBe(true)
+    expect(page.listError.value).toContain('合成刷新故障')
+    const retryButton = findVNode(renderPage(alSource, page), (v) => v.type === components.ElButton && hasText('重试')(v))
+    expect(retryButton).toBeTruthy()
+    // 页内模板重试按钮：与失败读取参数/游标完全相同（已生效筛选+当前页原游标）
+    const retryRead = deferred<ListResult>()
+    api.listAlDataApi.mockClear().mockReturnValueOnce(retryRead.promise)
+    const retrying = (retryButton!.props as { onClick: () => Promise<void> }).onClick()
+    await settle()
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, q: 'match_2', after_created_at: 't1', after_id: '1' })
+    // 新筛选生效（防抖到点发起新范围读取）后，在途重试的旧回包不得采纳
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('9')], page_size: 20, next_cursor: null })
+    vi.advanceTimersByTime(300)
+    await settle()
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, q: '新草稿' })
+    retryRead.resolve({ list: [row('late-old')], page_size: 20, next_cursor: null })
+    await retrying
+    await settle()
+    expect(page.list.value.map((r) => r.id)).toEqual(['9'])
+    expect(page.listError.value).toBe('')
+    expect(page.listStale.value).toBe(false)
   })
 
   it('未接入页内刷新的页签走原 /redirect 分支', async () => {

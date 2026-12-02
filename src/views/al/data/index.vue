@@ -214,10 +214,12 @@ function retryList() {
 
 /** 页签「重新加载」（当前页签页内通道，TagsView 中转——按钮与页签菜单同入口）：
  *  沿精确已生效类型/真实筛选参数/当前页/原游标只重读一次，不清缓存不重入；
- *  暂态失败沿同作用域保留旧行标旧数据，页内重试精确重发原读 */
+ *  replay 通道——请求即当前生效范围的原样重发，防抖草稿不参与读取与采纳（草稿
+ *  实际生效必经 fetchPage 递增 seq，旧回包届时自动弃置）；暂态失败沿同作用域
+ *  保留旧行标旧数据，页内重试精确重发原读 */
 function reloadCurrentView() {
   if (!selectedType.value) return
-  return fetchWithParams(selectedType.value, buildListParams(effectiveFilter(), pageSize.value, cursorStack.value[cursorStack.value.length - 1] ?? null))
+  return fetchWithParams(selectedType.value, buildListParams(effectiveFilter(), pageSize.value, cursorStack.value[cursorStack.value.length - 1] ?? null), true)
 }
 
 function goNext() {
