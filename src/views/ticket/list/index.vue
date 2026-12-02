@@ -11,11 +11,14 @@
  *   焦点，从详情沿应用内列表历史返回时恢复；readScope 隔离换条件后的失败/等待与旧数据
  * - 详情路由 → 静态路由 /tickets/:id（§3.2④；发起页/详情页均菜单外静态路由）
  * - 新建入口（ticket:create）→ /tickets/new（发起表单页=form-create 渲染器）
+ * - 批量添加标签（第18项 U03/U8 切片）：选择列（≤50 票/批）+工具条动作+逐票回执弹窗，
+ *   复用 addTicketTagsApi 串行逐票追加；仅重试失败项，403/404 同形通用反馈；
+ *   应用筛选/账号权限/会话换代即清选择并停发未发项（草稿输入不清，翻页保留所选）
  */
 import { formatDateTime } from '@/utils/datetime'
-import { computed, nextTick, onActivated, onDeactivated, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, onUnmounted, reactive, ref, watch } from 'vue'
 import {
-  ElAlert, ElButton, ElCard, ElCheckbox, ElDrawer, ElDatePicker, ElInput,
+  ElAlert, ElButton, ElCard, ElCheckbox, ElDialog, ElDrawer, ElDatePicker, ElInput,
   ElOption, ElSelect, ElTag, ElRadioButton, ElRadioGroup} from 'element-plus'
 import { ElMessage } from 'element-plus'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
@@ -25,21 +28,52 @@ import FilterBar from '@/components/FilterBar/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import UserNameText from '@/components/UserNameText/index.vue'
 import type { ProTableColumn } from '@/components/ProTable/types'
-import { getTicketStatsApi, type TicketStatsGroup, exportTicketsApi, listTicketTypesApi, listTicketsApi, STATUS_LABEL, TICKET_STATUSES } from '@/api/ticket'
+import { addTicketTagsApi, getTicketStatsApi, type TicketStatsGroup, exportTicketsApi, listTicketTypesApi, listTicketsApi, STATUS_LABEL, TICKET_STATUSES } from '@/api/ticket'
 import { apiReadError } from '@/utils/apiError'
 import { usePermission } from '@/common/auth'
-import { getSessionGeneration } from '@/common/auth/tokenStorage'
+import { getSessionGeneration, onSessionGenerationChange } from '@/common/auth/tokenStorage'
 import { useUserStore } from '@/store/modules/user'
+import { bulkTagLimit, useBulkTags } from './bulkTags'
 
 // keep-alive 契约：name=动态路由名（菜单 code ticket_list，组件路径 ticket/list/index）
 defineOptions({ name: 'ticket_list' })
 
 const router = useRouter()
 const route = useRoute()
-const { hasPerm } = usePermission()
+const { hasPerm, hasRoute } = usePermission()
 const userStore = useUserStore()
 const tableRef = ref<InstanceType<typeof ProTable>>()
 const canReadDetails = computed(() => hasPerm('ticket:read'))
+
+// 批量添加标签（第18项）：composable 管选中/串行发送/逐票回执；
+// 权限门沿用本模块路由权限的真实现有表示（hasRoute），不猜行级后端能力
+const canTagTickets = computed(() => hasRoute('/tickets'))
+const bulk = useBulkTags({
+  addTags: addTicketTagsApi,
+  session: getSessionGeneration,
+  allowed: () => canTagTickets.value,
+})
+const bulkVisible = ref(false)
+const bulkLabel = ref('')
+const bulkStateLabels = { pending: '等待发送', sending: '发送中', succeeded: '成功', failed: '失败', rejected: '失败（不可重试）', unavailable: '不可用', unsent: '未发送' }
+const hasBulkErrors = computed(() => bulk.rows.value.some(row => row.state === 'failed'))
+function closeBulk() {
+  if (bulk.running.value) bulk.cancel()
+  else bulkVisible.value = false
+}
+function openBulk() {
+  bulkLabel.value = ''
+  bulkVisible.value = true
+}
+function resetBulk() {
+  bulk.reset()
+  bulkVisible.value = false
+}
+watch(canTagTickets, (allowed) => { if (!allowed) resetBulk() }, { flush: 'sync' })
+// 会话拆除（登出/401 终态/守卫失败）同步清批量批次——不依赖 keep-alive 激活时机；
+// 卸载退订（与风险报表同款接缝）。permissionScope 与已应用条件处理保持原有路径
+const stopSessionWatch = onSessionGenerationChange(resetBulk)
+onUnmounted(() => { stopSessionWatch() })
 
 // 详情返回恢复（列表与详情返回切片）：点击标题时记下来源条件、滚动与焦点靶点；
 // keep-alive 激活且路由历史确为「列表 → 本详情」才恢复，其余（深链/换页签）按新读取走
@@ -103,9 +137,10 @@ applyRouteFilters()
 const { preset: datePreset, range: dateRange, apply: applyDatePreset, reset: presetReset } = useDatePresetRange()
 onActivated(() => {
   if (route.path !== '/tickets') return
-  // 会话换代（重登/换账号）后不恢复上一会话的详情来源
+  // 会话换代（重登/换账号）后不恢复上一会话的详情来源，同时清空上一会话的批量选择
   if (listSession !== getSessionGeneration()) {
     listSession = getSessionGeneration()
+    resetBulk()
     detailOrigin = undefined
   }
   const origin = detailOrigin
@@ -154,12 +189,16 @@ const appliedFilters = ref(readFilters())
 const permissionScope = computed(() => JSON.stringify([userStore.profile?.id, userStore.permissions]))
 const readScope = computed(() => JSON.stringify([getSessionGeneration(), permissionScope.value, appliedFilters.value]))
 watch(permissionScope, () => {
+  resetBulk()
   detailOrigin = undefined
   statsVisible.value = false
   void nextTick(() => tableRef.value?.refresh({ resetPage: true }))
 }, { flush: 'sync' })
 function applyFilters() {
-  appliedFilters.value = readFilters()
+  // 仅条件真变才清批量选择：草稿输入不清，翻页保留显式所选
+  const filters = readFilters()
+  if (JSON.stringify(filters) !== JSON.stringify(appliedFilters.value)) resetBulk()
+  appliedFilters.value = filters
   void nextTick(() => tableRef.value?.refresh({ resetPage: true }))
 }
 const appliedSummary = computed(() => {
@@ -240,7 +279,7 @@ const STATUS_TAG: Record<string, 'warning' | 'primary' | 'info' | 'success' | 'd
   rejected: 'danger',
 }
 
-const columns: ProTableColumn[] = [
+const ticketColumns: ProTableColumn[] = [
   { prop: 'id', label: 'ID', width: 90 },
   { prop: 'title', label: '标题', minWidth: 260, slot: 'title' },
   { prop: 'type_code', label: '类型', width: 130, slot: 'type_code' },
@@ -250,6 +289,10 @@ const columns: ProTableColumn[] = [
   { prop: 'sla_due_at', label: 'SLA 截止', width: 170, slot: 'sla_due_at' },
   { prop: 'created_at', label: '创建时间', width: 170, slot: 'created_at' },
 ]
+// 选择列仅对具备模块路由权限的用户呈现
+const columns = computed<ProTableColumn[]>(() => canTagTickets.value
+  ? [{ prop: 'selected', label: '选择', width: 64, align: 'center', slot: 'selection' }, ...ticketColumns]
+  : ticketColumns)
 
 function formatTime(iso?: string): string {
   if (!iso) return '—'
@@ -330,7 +373,22 @@ function typeLabel(code: string): string {
             <!-- 发起页=W4 下一批（form-create 动态表单，§3.2④ 静态路由） -->
             <el-button v-permission="'ticket:create'" type="primary" @click="router.push('/tickets/new')">新建工单</el-button>
           </div>
-          <div />
+          <div v-if="canTagTickets && (bulk.selected.value.size || bulk.rows.value.length)" class="ticket-bulk-controls">
+            <span role="status">已选 {{ bulk.selected.value.size }} / {{ bulkTagLimit }} 张</span>
+            <el-button v-if="bulk.rows.value.length" @click="bulkVisible = true">查看批次结果</el-button>
+            <el-button v-else :disabled="!bulk.selected.value.size" @click="openBulk">批量添加标签</el-button>
+            <el-button :disabled="bulk.running.value" @click="resetBulk">清空选择</el-button>
+          </div>
+        </template>
+
+        <!-- 选择列：显式勾选即选定（Set 按 ID，跨页保留）；满 50 张/发送中禁再勾 -->
+        <template #selection="{ row }">
+          <el-checkbox
+            :model-value="bulk.selected.value.has(row.id)"
+            :disabled="bulk.running.value || (!bulk.selected.value.has(row.id) && bulk.selected.value.size >= bulkTagLimit)"
+            :aria-label="`选择工单 ${row.title}`"
+            @update:model-value="value => bulk.select(row.id, value === true)"
+          />
         </template>
 
         <!-- 标题=详情入口（业界标准靶点）；无 ticket:read 权限降级纯文本。
@@ -374,6 +432,25 @@ function typeLabel(code: string): string {
         <template #created_at="{ row }">{{ formatTime(row.created_at) }}</template>
       </ProTable>
     </el-card>
+    <!-- 批量添加标签：逐票回执（aria-live）；运行中禁关闭，取消=停发未发项（已发项不假称回滚） -->
+    <el-dialog v-if="canTagTickets" v-model="bulkVisible" title="批量添加标签" width="min(560px, 95vw)"
+      :close-on-click-modal="!bulk.running.value" :close-on-press-escape="!bulk.running.value"
+      :show-close="!bulk.running.value">
+      <template v-if="!bulk.rows.value.length">
+        <p>为已选的 {{ bulk.selected.value.size }} 张工单添加标签。</p>
+        <el-input v-model="bulkLabel" maxlength="50" aria-label="标签" @keyup.enter="bulk.start(bulkLabel)" />
+      </template>
+      <ul v-else class="ticket-bulk-results" aria-label="逐票处理结果" aria-live="polite">
+        <li v-for="row in bulk.rows.value" :key="row.id">
+          {{ row.id }} · {{ bulkStateLabels[row.state] }}<template v-if="row.error"> · {{ row.error }}</template>
+        </li>
+      </ul>
+      <template #footer>
+        <el-button @click="closeBulk">{{ bulk.running.value ? '停止未发送项' : '关闭' }}</el-button>
+        <el-button v-if="!bulk.rows.value.length" type="primary" :disabled="!bulkLabel.trim()" @click="bulk.start(bulkLabel)">添加标签</el-button>
+        <el-button v-else-if="hasBulkErrors" :disabled="bulk.running.value" @click="bulk.retry">重试失败项</el-button>
+      </template>
+    </el-dialog>
     <el-drawer v-if="canReadStats" v-model="statsVisible" title="工单统计" size="min(620px, 95vw)">
       <el-radio-group v-model="statsGroup" aria-label="统计分组">
         <el-radio-button value="status">按状态</el-radio-button>
@@ -408,6 +485,17 @@ function typeLabel(code: string): string {
 .ticket-title-link {
   color: var(--el-color-primary);
   text-decoration: underline;
+}
+.ticket-bulk-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ticket-bulk-results {
+  max-height: 45vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 .stats-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .stats-table th, .stats-table td { padding: 8px; text-align: right; border-bottom: 1px solid var(--el-border-color-lighter); }

@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
 import { preparePage, renderPage, setupPage } from '@/test/sfcHarness'
 import source from './index.vue?raw'
+import * as bulkTags from './bulkTags'
 
 preparePage(source)
 
@@ -21,9 +22,10 @@ function setupList(query: Record<string, string> = {}) {
     'element-plus': { ElMessage: { error: vi.fn() }, ElCard: {} },
     '@tanstack/vue-query': { useQuery: (config: any) => { if (config.enabled) statsQuery = config; return { data: ref(), isFetching: ref(false), isError: ref(false), error: ref(null) } } },
     '@/store/modules/user': { useUserStore: () => ({ profile: { id: 'u1' }, permissions: ['route:/tickets'] }) },
-    '@/common/auth/tokenStorage': { getSessionGeneration: () => 1 },
+    '@/common/auth/tokenStorage': { getSessionGeneration: () => 1, onSessionGenerationChange: () => () => {} },
     '@vea/hooks': { useDatePresetRange: () => ({ preset: ref(''), range: ref([DATES.created_from, DATES.created_to]), apply() {}, reset() {} }), useAutoFilterRun: () => {} },
     '@/components/FilterBar/index.vue': {}, '@/components/ProTable/index.vue': {}, '@/components/UserNameText/index.vue': {},
+    './bulkTags': bulkTags,
   })
   return { page, lifecycle, list, stats, xlsx, statsQuery, route, router, allowStats, canRead }
 }
