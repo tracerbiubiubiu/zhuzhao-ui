@@ -1034,3 +1034,42 @@ it('picker 旧实例回包不覆盖重开后的候选', async () => {
   expect(associateOptions(harness).map(node => node.props!['aria-label'])).toEqual([`选择 ${peerRow.risk.human_key}`])
   expect(dialogText(harness.dialogByTitle('标记疑似同一风险')!)).not.toContain('BAIT')
 })
+
+it('取消后重开同锚：旧提交成功只结束原操作，不关新框、不回读', async () => {
+  const harness = await openWithAssociations(['risk:manage'])
+  // 渲染按钮回调发起：入口 → 候选 → 确认（POST 挂起）
+  findNodes(harness.render(), node => node.props?.['data-testid'] === 'associate-open')[0]!.props!.onClick()
+  await settle()
+  associateOptions(harness)[0]!.props!.onClick()
+  let releaseA!: (value: unknown) => void
+  harness.associateApi.mockImplementationOnce(() => new Promise(resolve => { releaseA = resolve }))
+  const submitting = harness.page.submitAssociate()
+  expect(harness.page.associateSession.value).toMatchObject({ operationId: 'op-01', phase: 'pending' })
+
+  // 实际点击「取消」关闭弹框，再经入口重开同锚（原挂起会话找回）
+  const cancel = footerButtons(harness.dialogByTitle('标记疑似同一风险'))
+    .find(node => nodeText(node) === '取消')!
+  cancel.props!.onClick()
+  await settle()
+  expect(harness.page.associateVisible.value).toBe(false)
+  await openAssociateDialog(harness)
+  expect(harness.page.associateSession.value).toMatchObject({ operationId: 'op-01', phase: 'pending' })
+
+  // 放行前拍关联 GET 计数：旧成功只结束自己的原操作
+  const getCalls = harness.listAssoc.mock.calls.length
+  releaseA(associateReceiptOf('op-01'))
+  await submitting
+  await settle()
+  expect(harness.associateApi).toHaveBeenCalledTimes(1)
+  expect(harness.page.associateVisible.value).toBe(true)
+  expect(harness.page.associateSession.value).toBeUndefined()
+  expect(harness.listAssoc.mock.calls.length).toBe(getCalls)
+
+  // 重开框继续交互：新操作成功正常关框并恰好只读一次
+  associateOptions(harness)[0]!.props!.onClick()
+  harness.associateApi.mockResolvedValueOnce(associateReceiptOf('op-02'))
+  await harness.page.submitAssociate()
+  expect(harness.associateApi).toHaveBeenCalledTimes(2)
+  expect(harness.page.associateVisible.value).toBe(false)
+  expect(harness.listAssoc.mock.calls.length).toBe(getCalls + 1)
+})

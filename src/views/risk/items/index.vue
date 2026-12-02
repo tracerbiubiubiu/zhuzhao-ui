@@ -745,22 +745,26 @@ async function submitAssociate() {
   const current = associateSession.value
   const input = current?.phase === 'unknown' ? current.input : buildAssociateInput()
   if (!input || !writer.value || associatePending.value) return
-  // 捕获本次操作的作用域（锚点+作用域代次+会话代次）：await 之后只有仍属本
-  // 作用域的完成才允许关闭对话框或回读，旧操作不得作用于新作用域。
+  // 捕获本次操作的作用域与发起弹框实例：await 之后只有发起实例仍有效（未被
+  // 取消/未随锚点或权限收口更换）的完成才允许关框或回读；旧成功只结束自己的
+  // 原操作，重开后的新框不受影响、不额外读写。
   const generation = getSessionGeneration()
   const epoch = associateEpochs.get(input.id) ?? 0
+  const initiator = associateTarget.value
   const key = associateScopeKey(input.id)
   const pending = associateWrites.submit(key, input)
   writeVersion.value++
   const outcome = await pending
   writeVersion.value++
-  const stillOurs = () => getSessionGeneration() === generation
+  const initiatorLive = () => associateTarget.value === initiator && associateVisible.value
+    && getSessionGeneration() === generation
     && (associateEpochs.get(input.id) ?? 0) === epoch
-    && associateTarget.value?.id === input.id && associateVisible.value
   if (outcome.kind === 'done') {
-    if (stillOurs()) closeAssociate()
-    // 成功回读只属本次操作的锚点现势；作用域已终止则交由该锚下次正常读面取数
-    if (detail.value.kind === 'ready' && detail.value.id === input.id
+    const initiatorStill = initiatorLive()
+    if (initiatorStill) closeAssociate()
+    // 成功回读只属发起实例的锚点现势；实例已更换则交由该锚下次正常读面取数
+    // （守卫在关框前求值：closeAssociate 会清空 target 引用）
+    if (initiatorStill && detail.value.kind === 'ready' && detail.value.id === input.id
       && getSessionGeneration() === generation
       && (associateEpochs.get(input.id) ?? 0) === epoch) {
       reloadAssociations()
