@@ -23,11 +23,13 @@ type AlPage = {
   list: vue.Ref<AlDataDoc[]>
   listError: vue.Ref<string>
   listStale: vue.Ref<boolean>
+  listLoading: vue.Ref<boolean>
   page: vue.Ref<number>
   filt: { q: string; field: string; value: string }
   scheduleFiltFetch(): void
   retryList(): Promise<void>
   goNext(): void
+  goPrev(): void
   refresh(expectedDetailSession?: number, filterScope?: 'applied' | 'visible'): Promise<void>
   onDelete(row: AlDataDoc): Promise<void>
 }
@@ -283,6 +285,73 @@ describe('页签「重新加载」按钮 → 活动数据页页内刷新（真�
     expect(page.list.value.map((r) => r.id)).toEqual(['9'])
     expect(page.listError.value).toBe('')
     expect(page.listStale.value).toBe(false)
+  })
+
+  it('已生效筛选第 2 页首读失败+未生效草稿：页签刷新沿已应用 match+原游标只读一次；草稿生效后发 match_24 首页无 cursor，旧迟到不进入', async () => {
+    vi.useFakeTimers()
+    const { page, api, components } = await setupAlPage()
+    // 已生效筛选 match → 第 1 页成功（cursor t1）→ 第 2 页首读暂态失败（此页无成功行）
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1'), row('2')], page_size: 20, next_cursor: boundary('t1') })
+    page.filt.q = 'match'
+    page.scheduleFiltFetch()
+    vi.advanceTimersByTime(300)
+    await settle()
+    api.listAlDataApi.mockRejectedValueOnce(httpError(503, '合成第 2 页故障'))
+    page.goNext()
+    await settle()
+    expect(page.list.value).toEqual([])
+    expect(page.listError.value).toContain('合成第 2 页故障')
+    // 输入待防抖草稿 match_24，防抖到前点真实页签重新加载
+    page.filt.q = 'match_24'
+    page.scheduleFiltFetch()
+    const { tagsViewStore, page: tagsPage } = setupTagsView('/al/data')
+    tagsViewStore.visitedViews = [alDataTag]
+    const reloadRead = deferred<ListResult>()
+    api.listAlDataApi.mockClear().mockReturnValueOnce(reloadRead.promise)
+    const button = reloadButton(renderPage(tagsViewSource, tagsPage))
+    const reloading = (button!.props as { onClick: () => Promise<void> }).onClick()
+    await settle()
+    // 父提交红线：effectiveFilter 无成功行时回退草稿——发出新 q 配旧游标的混合读
+    expect(api.listAlDataApi).toHaveBeenCalledTimes(1)
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, q: 'match', after_created_at: 't1', after_id: '1' })
+    // 未成功+加载间无假空：零行、无错误标记、不渲染「暂无数据」
+    expect(page.list.value).toEqual([])
+    expect(page.listError.value).toBe('')
+    expect(page.listStale.value).toBe(false)
+    expect(page.listLoading.value).toBe(true)
+    expect(findVNode(renderPage(alSource, page), (v) => v.type === components.ElEmpty && (v.props as { description?: string } | undefined)?.description === '暂无数据')).toBeUndefined()
+    // 草稿生效：发 match_24 首页（无 cursor），结果正确落位
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('9')], page_size: 20, next_cursor: null })
+    vi.advanceTimersByTime(300)
+    await settle()
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, q: 'match_24' })
+    expect(page.list.value.map((r) => r.id)).toEqual(['9'])
+    // 排定旧回包最后到：不进入新范围
+    reloadRead.resolve({ list: [row('late')], page_size: 20, next_cursor: null })
+    await reloading
+    await settle()
+    expect(page.list.value.map((r) => r.id)).toEqual(['9'])
+    expect(page.listError.value).toBe('')
+  })
+
+  it('已失败第 2 页返回首页：仍按已生效筛选读取，不借未生效草稿', async () => {
+    vi.useFakeTimers()
+    const { page, api } = await setupAlPage()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1'), row('2')], page_size: 20, next_cursor: boundary('t1') })
+    page.filt.q = 'match'
+    page.scheduleFiltFetch()
+    vi.advanceTimersByTime(300)
+    await settle()
+    api.listAlDataApi.mockRejectedValueOnce(httpError(503, '合成第 2 页故障'))
+    page.goNext()
+    await settle()
+    page.filt.q = 'match_24'
+    page.scheduleFiltFetch()
+    // 返回首页：已生效筛选（match），无游标（父提交红线：借草稿发 match_24）
+    api.listAlDataApi.mockClear().mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
+    page.goPrev()
+    await settle()
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, q: 'match' })
   })
 
   it('未接入页内刷新的页签走原 /redirect 分支', async () => {

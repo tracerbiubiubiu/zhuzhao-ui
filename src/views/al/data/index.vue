@@ -23,6 +23,8 @@
  * - 2026-12-03 页签刷新页内通道：当前页签「重新加载」（按钮/菜单同入口，TagsView
  *   tagRefresh 注册表中转）不清缓存不重入，沿精确已生效类型/真实筛选/当前页/原游标
  *   只重读一次；登记随实例释放，未接入路由保持原 /redirect 分支
+ * - 2026-12-03 生效读快照（issuedScope）：发起即替换、成败不变——首读失败页的页签
+ *   刷新/翻页/返回仍沿已生效类型/筛选/游标整体，不回退未生效草稿；换号/撤权清空
  */
 import { apiErrorBody, apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
@@ -110,6 +112,9 @@ const page = computed(() => cursorStack.value.length + 1)
  *  （未成对的 field/value 草稿不进请求=同一查询，不构成新作用域）。 */
 interface ListRowsScope { type: string; params: Record<string, unknown>; session: string }
 const rowsScope = ref<ListRowsScope | null>(null)
+/** 生效读取快照：发起即替换（无论成败——首读失败页的页签刷新/翻页/返回同样沿已生效
+ *  条件，不依赖是否有成功行，不回退未生效草稿）；换号/撤权即清空，不借旧依据 */
+const issuedScope = ref<ListRowsScope | null>(null)
 /** 失败读取快照：重试按失败请求的原类型+原参数原页重放（只读——不重放任何业务写） */
 const lastFailedRead = ref<{ type: string; params: Record<string, unknown> } | null>(null)
 function sameRowsScope(a: ListRowsScope | null, b: ListRowsScope | null): boolean {
@@ -137,10 +142,11 @@ function buildListParams(filter: { q: string; field: string; value: string }, si
   }
 }
 const liveFilter = () => ({ q: filt.q, field: filt.field, value: filt.value })
-/** 翻页/刷新/重试收敛到当前生效条件（rowsScope 的实际发送筛选）——防抖草稿不参与，防止
- *  新筛选配旧游标的混合请求；尚无生效行时（首读前）用现行草稿。 */
+/** 翻页/刷新/重试/页签重载收敛到当前生效读取快照（issuedScope 的实际发送筛选——发起
+ *  即替换，不依赖是否有成功行）——防抖草稿不参与，防止新筛选配旧游标的混合请求；
+ *  尚无任何已发起读取时（上下文新建）用现行草稿。 */
 function effectiveFilter(): { q: string; field: string; value: string } {
-  const params = rowsScope.value?.params as { q?: string; field?: string; value?: string } | undefined
+  const params = issuedScope.value?.params as { q?: string; field?: string; value?: string } | undefined
   return params ? { q: params.q ?? '', field: params.field ?? '', value: params.value ?? '' } : liveFilter()
 }
 /** 现行草稿下的作用域：迟到回包采用资格的判定基准（防抖草稿未生效即不代表当前范围） */
@@ -161,6 +167,7 @@ async function fetchWithParams(type: string, params: Record<string, unknown>, re
   if (!type || !readContextValid()) return // 撤权/会话失效后不发读——排队中的旧筛选防抖到点同样拦下
   const seq = ++fetchSeq
   const reqScope: ListRowsScope = { type, params, session: currentSessionScope() }
+  issuedScope.value = reqScope // 发起即替换生效读快照（成败不变——范围不符不借旧依据）
   const retryingRows = sameRowsScope(reqScope, rowsScope.value)
   listLoading.value = true
   listError.value = ''
@@ -716,6 +723,7 @@ function invalidateDataScope() {
   listLoading.value = false
   nextCursor.value = null
   rowsScope.value = null
+  issuedScope.value = null // 换号/撤权：生效读快照一并作废，不借旧依据
   lastFailedRead.value = null
   invalidatePageTarget()
 }
