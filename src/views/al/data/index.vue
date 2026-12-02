@@ -28,6 +28,13 @@
  * - 2026-12-03 加载时无行（含无已确认行与已确认空集再刷新）不挂载空表格（EP 默认
  *   空态文字「暂无数据」透过遮罩可见），只显示明确加载状态；成功空集/有行/失败
  *   展示不变
+ * - 2026-12-03 键盘与窄屏（合同 §4「窄屏类型侧栏可收纳为选择器，类型/字段/错误与
+ *   按钮有键盘名称」）：分组折叠与类型项改原生 button（Enter/Space 切换、可见焦点、
+ *   aria-expanded/aria-current 选中反馈），选型仍写同一 selectedType（同 watch/
+ *   fetchPage 单读取通道，重复同选不重读）；≤767px（Layout 移动端同断点）双栏改
+ *   纵向、类型侧栏收纳为选择器（el-select，同一 selectedType 通道，分组随
+ *   option-group 保留），卡头主动作可换行——桌面分组/搜索/选型语义与废弃类型
+ *   只读权限不变
  */
 import { apiErrorBody, apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
@@ -36,7 +43,7 @@ import { useTableFit } from '@vea/hooks'
 import {
   ElAlert, ElButton, ElCard, ElCheckbox, ElDescriptions, ElDescriptionsItem, ElDialog, ElDrawer,
   ElEmpty, ElForm, ElFormItem, ElInput, ElInputNumber, ElMessage, ElMessageBox,
-  ElOption, ElSelect, ElTable, ElTableColumn, ElTag,
+  ElOption, ElOptionGroup, ElSelect, ElTable, ElTableColumn, ElTag,
 } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
@@ -744,51 +751,71 @@ useTableFit(dataTable, () => list.value)
 
 <template>
   <div class="fill-page p-4">
-    <div class="flex flex-1 gap-4 min-h-0">
-      <!-- 左：类型清单（分组+搜索；点击切换——取代下拉，类型全集与废弃态一眼可见） -->
+    <div class="al-columns flex flex-1 gap-4 min-h-0">
+      <!-- 左：类型清单（分组+搜索；点击/键盘切换——取代下拉，类型全集与废弃态一眼可见；
+           窄屏（≤767）收纳为选择器——侧栏搜索/清单隐藏，选择/键盘走同一 selectedType 通道） -->
       <el-card shadow="never" class="w-[240px] al-pane al-pane--left">
         <template #header>
           <span class="font-semibold">活动类型</span>
         </template>
-        <el-input v-model="typeFilter" placeholder="搜索类型" clearable size="small" class="mb-2" />
+        <el-select
+          v-model="selectedType" class="al-type-select" filterable
+          placeholder="选择类型" aria-label="选择活动类型"
+        >
+          <el-option-group label="使用中">
+            <el-option v-for="t in activeFiltered" :key="t.type_name" :label="t.type_name" :value="t.type_name" />
+          </el-option-group>
+          <el-option-group v-if="deprecatedFiltered.length" label="已废弃（只读）">
+            <el-option v-for="t in deprecatedFiltered" :key="t.type_name" :label="`${t.type_name}（已废弃，只读）`" :value="t.type_name" />
+          </el-option-group>
+        </el-select>
+        <el-input v-model="typeFilter" class="al-type-search mb-2" placeholder="搜索类型" clearable size="small" />
         <el-alert v-if="typesError" :title="typesError" type="error" :closable="false"><el-button size="small" @click="typesQuery.refetch()">重试</el-button></el-alert>
         <div v-else class="al-type-list">
           <template v-if="!typesQuery.isLoading.value && filteredTypes.length">
-            <div
+            <button
+              type="button"
               class="al-type-group al-type-group--toggle"
+              :aria-expanded="activeOpenEff"
               @click="activeOpen = !activeOpen"
             >
               <span>使用中（{{ activeFiltered.length }}）</span>
               <span class="al-type-chevron" :class="{ open: activeOpenEff }">▾</span>
-            </div>
+            </button>
             <template v-if="activeOpenEff">
-              <div
+              <button
                 v-for="t in activeFiltered" :key="t.type_name"
+                type="button"
                 class="al-type-item" :class="{ 'al-type-item--active': selectedType === t.type_name }"
+                :aria-current="selectedType === t.type_name ? 'true' : undefined"
                 @click="selectedType = t.type_name"
               >
                 <span class="al-type-name">{{ t.type_name }}</span>
                 <span class="al-type-meta">{{ t.fields.length }} 字段</span>
-              </div>
+              </button>
             </template>
             <template v-if="deprecatedFiltered.length">
-              <div
+              <button
+                type="button"
                 class="al-type-group al-type-group--toggle mt-2"
+                :aria-expanded="deprecatedOpenEff"
                 @click="deprecatedOpen = !deprecatedOpen"
               >
                 <span>已废弃（只读）</span>
                 <span class="al-type-chevron" :class="{ open: deprecatedOpenEff }">▾</span>
-              </div>
+              </button>
               <template v-if="deprecatedOpenEff">
-                <div
+                <button
                   v-for="t in deprecatedFiltered" :key="t.type_name"
+                  type="button"
                   class="al-type-item" :class="{ 'al-type-item--active': selectedType === t.type_name }"
+                  :aria-current="selectedType === t.type_name ? 'true' : undefined"
                   :title="`${t.type_name}（已废弃，只读）`"
                   @click="selectedType = t.type_name"
                 >
                   <span class="al-type-name">{{ t.type_name }}</span>
                   <el-tag size="small" type="info">废</el-tag>
-                </div>
+                </button>
               </template>
             </template>
           </template>
@@ -799,9 +826,9 @@ useTableFit(dataTable, () => list.value)
       <!-- 右：所选类型的数据区（原单卡内容平移） -->
       <el-card v-if="!typesError" shadow="never" class="flex-1 al-pane al-pane--right">
         <template #header>
-          <div class="flex items-center justify-between">
-            <span class="font-semibold">{{ selectedType || '活动数据' }}</span>
-            <div v-if="selectedType">
+          <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <span class="font-semibold truncate min-w-0">{{ selectedType || '活动数据' }}</span>
+            <div v-if="selectedType" class="flex flex-wrap items-center gap-2 flex-none">
               <!-- 废弃类型只读：写入/导入随 409 门同步隐藏；导出（存档）保留 -->
               <el-button v-if="!isDeprecated" v-permission="'activelist:data:write'" type="primary" size="small" @click="openCreate">写入</el-button>
               <el-button v-if="!isDeprecated" v-permission="'activelist:data:write'" size="small" @click="openImport">导入</el-button>
@@ -1068,7 +1095,25 @@ useTableFit(dataTable, () => list.value)
   min-height: 0;
 }
 
-/* 左栏类型清单：分组标题/清单项（点选切换）/选中态/元信息 */
+/* 左栏类型清单：分组标题/清单项（点选/键盘切换）/选中态/元信息。
+   分组与类型项为原生 button（键盘可达）——先做按钮形态归零（同特异性、
+   置于 hover/选中态规则之前，后者照常覆盖背景）。 */
+.al-type-select {
+  display: none; /* 桌面两栏不显示；窄屏（≤767）收纳为选择器 */
+}
+.al-type-group--toggle,
+.al-type-item {
+  border: 0;
+  background: transparent;
+  width: 100%;
+  font-family: inherit;
+  text-align: left;
+}
+.al-type-group--toggle:focus-visible,
+.al-type-item:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -2px;
+}
 .al-type-list {
   flex: 1;
   min-height: 0;
@@ -1133,5 +1178,25 @@ useTableFit(dataTable, () => list.value)
   flex: none;
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+/* 窄屏（≤767，Layout 移动端同断点）：双栏改纵向——类型侧栏收纳为选择器，
+   数据区与卡头主动作吃满行宽；选择器与桌面类型项写同一 selectedType（同
+   watch/fetchPage 通道，不新增读取面）。 */
+@media (width <= 767px) {
+  .al-columns {
+    flex-direction: column;
+  }
+  .al-pane--left {
+    width: auto;
+  }
+  .al-type-search,
+  .al-type-list {
+    display: none;
+  }
+  .al-type-select {
+    display: block;
+    width: 100%;
+  }
 }
 </style>
