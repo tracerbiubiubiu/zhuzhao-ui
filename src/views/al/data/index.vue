@@ -250,14 +250,18 @@ watch(selectedType, () => {
   fetchPage(null)
 })
 
-function refresh(expectedDetailSession = detailSession) {
-  // 刷新回首页（cursor 可能因写入漂移——保守重置）；收敛到生效条件，防抖草稿不混入回读
+/** filterScope='applied'（默认）收敛到生效条件（写后回读等）；'visible' 用现行输入框
+ *  可见筛选——keep-alive 返回时排队防抖已被离台取消，激活读取即补上本轮生效条件，
+ *  页面不再停留在旧行+新筛选的混合状态。 */
+function refresh(expectedDetailSession = detailSession, filterScope: 'applied' | 'visible' = 'applied') {
+  // 刷新回首页（cursor 可能因写入漂移——保守重置）
   resetCursor(cursorStack.value)
   if (expectedDetailSession === detailSession) {
     detailVisible.value = false
     detailRow.value = null
   }
-  return fetchWithParams(selectedType.value, buildListParams(effectiveFilter(), pageSize.value, null))
+  const filter = filterScope === 'visible' ? liveFilter() : effectiveFilter()
+  return fetchWithParams(selectedType.value, buildListParams(filter, pageSize.value, null))
 }
 
 // ─── 新增/编辑（schema 驱动表单）───
@@ -700,7 +704,7 @@ function invalidateDataScope() {
 watch([sessionGeneration, () => userStore.profile?.id, canReadAlData], invalidateDataScope, { flush: 'sync' })
 
 onActivated(() => {
-  if (selectedType.value) void refresh()
+  if (selectedType.value) void refresh(detailSession, 'visible')
 })
 onDeactivated(invalidatePageTarget)
 onScopeDispose(invalidatePageTarget)

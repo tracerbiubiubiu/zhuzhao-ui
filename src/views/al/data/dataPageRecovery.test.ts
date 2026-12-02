@@ -488,9 +488,9 @@ describe('AL 数据页读取作用域（会话代次/主体/路由读权）', ()
     expect(page.list.value).toEqual([])
   })
 
-  it('keep-alive 离台取消已排队的筛选防抖；同身份返回旧行保留', async () => {
+  it('keep-alive 离台取消已排队的筛选防抖；返回按可见筛选回读首页并采用结果', async () => {
     vi.useFakeTimers()
-    const { page, api, deactivate } = await setup()
+    const { page, api, activate, deactivate } = await setup()
     api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
     await page.refresh()
     expect(page.list.value).toHaveLength(1)
@@ -499,8 +499,32 @@ describe('AL 数据页读取作用域（会话代次/主体/路由读权）', ()
     deactivate()
     vi.advanceTimersByTime(300)
     await settle()
-    expect(api.listAlDataApi).toHaveBeenCalledTimes(2) // 父红：离台后排队防抖仍发读
-    expect(page.list.value.map((r) => r.id)).toEqual(['1']) // 同身份返回保留旧行语义不变
+    expect(api.listAlDataApi).toHaveBeenCalledTimes(2) // 离台确认为零读（父红：排队防抖仍发读）
+    expect(page.list.value.map((r) => r.id)).toEqual(['1'])
+    // 返回合法页：按可见 q（离台前输入、timer 已取消）只读一次首页且采用结果
+    // （父红：refresh 沿旧 rowsScope 发无 q 读，回包被可见 q 丢弃，页面长期停在旧行+新筛选混合态）
+    api.listAlDataApi.mockClear().mockResolvedValueOnce({ list: [row('7')], page_size: 20, next_cursor: null })
+    activate()
+    await settle()
+    expect(api.listAlDataApi).toHaveBeenCalledTimes(1)
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, q: '离台草稿' })
+    expect(page.list.value.map((r) => r.id)).toEqual(['7'])
+    expect(page.page.value).toBe(1)
+    expect(page.listError.value).toBe('')
+  })
+
+  it('同一范围返回（无待应用筛选）遇 503：仍保留旧行标旧数据', async () => {
+    const { page, api, activate, deactivate } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    deactivate() // 无排队防抖——正常离台
+    api.listAlDataApi.mockClear().mockRejectedValueOnce(httpError(503, '合成返回故障'))
+    activate()
+    await settle()
+    expect(api.listAlDataApi).toHaveBeenCalledTimes(1)
+    expect(page.list.value.map((r) => r.id)).toEqual(['1'])
+    expect(page.listStale.value).toBe(true)
+    expect(page.listError.value).toContain('合成返回故障')
   })
 })
 
