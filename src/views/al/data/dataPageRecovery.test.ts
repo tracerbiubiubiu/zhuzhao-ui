@@ -1,11 +1,12 @@
 import * as vue from 'vue'
 import { renderToString } from 'vue/server-renderer'
-import { ElConfigProvider, ElTable } from 'element-plus'
-import { describe, expect, it, vi } from 'vitest'
+import { QueryClient, useQuery } from '@tanstack/vue-query'
+import { ElButton, ElConfigProvider, ElTable } from 'element-plus'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { AlCursor, AlDataDoc, AlFieldDef, AlTypeDef } from '@/api/al'
 import { checkRoutePermission } from '@/router/routePermission'
 import zhCn from 'element-plus/es/locale/lang/zh-cn.mjs'
-import { deferred, httpError, preparePage, renderPage, settle, setupPage } from '@/test/sfcHarness'
+import { deferred, findNode, httpError, preparePage, renderPage, settle, setupPage } from '@/test/sfcHarness'
 import * as cursorPager from './cursorPager'
 import source from './index.vue?raw'
 
@@ -56,7 +57,13 @@ const READ_PERMS = ['route:/al/data', 'route:/home', 'activelist:data:read', 'ac
 // 编译并执行真实页面 setup；仅替换网络、路由、会话和渲染依赖，保留 Vue 状态与页面提交逻辑。
 // routePermission 用仓内真实模块（纯函数，单语义不镜像）。模板组件按 setup 绑定解析，
 // 夹具须提供同名占位才能物化模板 VNode。
-async function setup({ perms = READ_PERMS, listAlDataApi, realElTable }: { perms?: string[]; listAlDataApi?: ReturnType<typeof vi.fn>; realElTable?: boolean } = {}) {
+async function setup({ perms = READ_PERMS, listAlDataApi, realElTable, queryClient, typeComponents }: {
+  perms?: string[]
+  listAlDataApi?: ReturnType<typeof vi.fn>
+  realElTable?: boolean
+  queryClient?: QueryClient
+  typeComponents?: Record<string, unknown>
+} = {}) {
   const userStore = vue.reactive<{ profile: { id: string } | null; permissions: string[] }>({
     profile: { id: 'u1' }, permissions: [...perms],
   })
@@ -73,19 +80,20 @@ async function setup({ perms = READ_PERMS, listAlDataApi, realElTable }: { perms
     importAlDataApi: vi.fn().mockResolvedValue({ rows: 1, deleted: 0, max_id: '9' }),
   }
   const definition: AlTypeDef = { type_name: 'synthetic_edit', fields, status: 'active', version: 1, created_at: '', updated_at: '' }
+  api.listAlTypesApi.mockResolvedValue({ list: [definition], total: 1 })
   const messages = { success: vi.fn(), info: vi.fn(), error: vi.fn(), warning: vi.fn() }
   const confirm = vi.fn().mockResolvedValue(undefined)
   const typesQuery = { data: vue.ref<{ list: AlTypeDef[]; total: number }>({ list: [definition], total: 1 }), error: vue.ref<unknown>(null), isLoading: vue.ref(false) }
   const components: Record<string, unknown> = {
     ElAlert: {}, ElButton: {}, ElCard: {}, ElCheckbox: {}, ElDescriptions: {}, ElDescriptionsItem: {},
     ElDialog: {}, ElDrawer: {}, ElEmpty: {}, ElForm: {}, ElFormItem: {}, ElInput: {}, ElInputNumber: {},
-    ElOption: {}, ElSelect: {}, ElTable: {}, ElTableColumn: {}, ElTag: {},
+    ElOptionGroup: {}, ElOption: {}, ElSelect: {}, ElTable: {}, ElTableColumn: {}, ElTag: {}, ...typeComponents,
   }
   if (realElTable) components.ElTable = ElTable // 仅目标组件给真实实现（SSR 实际执行 EP 空态）
   const libs: Record<string, unknown> = {
     'element-plus': { ElMessage: messages, ElMessageBox: { confirm }, ...components },
     'vue-router': { useRouter: () => ({}) },
-    '@tanstack/vue-query': { useQuery: () => typesQuery },
+    '@tanstack/vue-query': { useQuery: queryClient ? (options: Parameters<typeof useQuery>[0]) => useQuery(options, queryClient) : () => typesQuery },
     '@vea/hooks': { useTableFit() {} },
     '@/api/al': api,
     './cursorPager': cursorPager,
@@ -678,5 +686,178 @@ describe('AL 写成功回读首页（游标分页语义保留）', () => {
     expect(api.listAlDataApi.mock.lastCall?.[1]).not.toHaveProperty('after_created_at')
     expect(page.list.value.map((r) => r.id)).toEqual(['9'])
     expect(page.page.value).toBe(1)
+  })
+})
+
+// 挂载真实左栏模板、ElButton 和 Vue Query。Node 宿主只模拟布局、焦点及控件 focus API。
+async function mountTypePane({ cold = false } = {}) {
+  let width = 390
+  class Host {
+    constructor(readonly tag: string) {}
+    parent: Host | null = null
+    children: Host[] = []
+    props: Record<string, any> = {}
+    getClientRects() {
+      const narrow = width <= 767
+      const shown = this.tag === 'combobox' ? narrow : this.tag === 'search' ? !narrow : true
+      return shown ? [{}] : []
+    }
+    focus() {
+      if (doc.activeElement === this || !this.getClientRects().length || this.props.disabled) return
+      doc.activeElement = this
+      doc.dispatchEvent(new Event('focusin'))
+    }
+    find(tag: string): Host | undefined {
+      if (this.tag === tag) return this
+      for (const child of this.children) {
+        const found = child.find(tag)
+        if (found) return found
+      }
+    }
+  }
+  const body = new Host('body')
+  const doc = Object.assign(new EventTarget(), { body, activeElement: body })
+  class HostClick {
+    constructor(readonly currentTarget: Host) {}
+  }
+  vi.stubGlobal('MouseEvent', HostClick)
+  vi.stubGlobal('document', doc)
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  const renderer = vue.createRenderer<Host, Host>({
+    createElement: tag => new Host(tag), createText: () => new Host('text'), createComment: () => new Host('comment'),
+    setText() {}, setElementText() {},
+    patchProp: (el, key, _prev, value) => { el.props[key] = value },
+    insert(el, parent, anchor) {
+      el.parent = parent
+      parent.children.splice(anchor ? parent.children.indexOf(anchor) : parent.children.length, 0, el)
+    },
+    remove(el) {
+      for (let node: Host | null = doc.activeElement; node; node = node.parent) {
+        if (node === el) doc.activeElement = body
+      }
+      el.parent?.children.splice(el.parent.children.indexOf(el), 1)
+      el.parent = null
+    },
+    parentNode: el => el.parent,
+    nextSibling: el => el.parent?.children[el.parent.children.indexOf(el) + 1] ?? null,
+  })
+  function control(tag: string) {
+    return vue.defineComponent({
+      setup(_, { expose }) {
+        const input = vue.shallowRef<Host>()
+        expose({ focus: () => input.value!.focus() })
+        return () => vue.h(tag, { ref: input })
+      },
+    })
+  }
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  onTestFinished(() => client.clear())
+  const container = vue.defineComponent({ setup: (_, { slots }) => () => vue.h('section', slots.default?.()) })
+  const state = await setup({ queryClient: client, typeComponents: {
+    ElAlert: container, ElCard: container, ElButton, ElSelect: control('combobox'), ElInput: control('search'),
+  } })
+  const key = ['al', 'types']
+  const cached = client.getQueryData(key)
+  expect(cached).toBeDefined()
+  const refetch = () => client.refetchQueries({ queryKey: key })
+  state.api.listAlTypesApi.mockRejectedValueOnce(httpError(503, '合成类型清单不可用'))
+  if (cold) await client.resetQueries({ queryKey: key })
+  else await refetch()
+  const app = renderer.createApp({
+    setup: () => ({ ...state.page }),
+    render: () => findNode(renderPage(source, state.page), v => v.props?.class?.includes('al-pane--left')),
+  })
+  app.directive('permission', {})
+  app.directive('loading', {})
+  app.mount(body)
+  onTestFinished(() => app.unmount())
+  const retry = body.find('button')!
+  const select = body.find('combobox')!
+  const search = body.find('search')!
+  expect(select.props.disabled).toBe(true)
+  const request = deferred()
+  state.api.listAlTypesApi.mockClear().mockReturnValueOnce(request.promise)
+  state.api.listAlDataApi.mockClear()
+  return {
+    ...state, body, doc, retry, select, search, refetch,
+    click: () => retry.props.onClick(new HostClick(retry)),
+    resize: (px: number) => { width = px },
+    async finish(success = true) {
+      if (success) request.resolve(cached)
+      else request.reject(httpError(503, '合成重试失败'))
+      await vi.waitFor(() => expect(client.isFetching()).toBe(0))
+      await settle()
+    },
+  }
+}
+
+describe('类型清单重试焦点', () => {
+  it.each([[390, 390], [1280, 1280], [1280, 390], [390, 1280]])('%ipx 发起，%ipx 恢复后聚焦可用控件', async (from, to) => {
+    const p = await mountTypePane()
+    p.resize(from)
+    p.retry.focus()
+    p.click()
+    p.resize(to)
+    await p.finish()
+    expect(p.select.props.disabled).toBe(false)
+    expect(p.doc.activeElement.tag).toBe(to === 390 ? 'combobox' : 'search')
+    expect(p.page.selectedType.value).toBe('synthetic_edit')
+    expect(p.api.listAlTypesApi).toHaveBeenCalledTimes(1)
+    expect(p.api.listAlDataApi).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('无缓存重试提前卸载告警，等待期间主动移焦=%s', async moved => {
+    const p = await mountTypePane({ cold: true })
+    p.resize(1280)
+    p.retry.focus()
+    p.click()
+    await settle()
+    expect(p.doc.activeElement.tag).toBe('body')
+    if (moved) {
+      p.search.focus()
+      p.body.focus()
+    }
+    await p.finish()
+    expect(p.doc.activeElement.tag).toBe(moved ? 'body' : 'search')
+    expect(p.api.listAlTypesApi).toHaveBeenCalledTimes(1)
+    expect(p.api.listAlDataApi).not.toHaveBeenCalled()
+  })
+
+  it.each(['再次失败', '后台恢复', '无焦点点击', '移到其他控件', '主动失焦到 body'])('%s 时不接管焦点', async scenario => {
+    const p = await mountTypePane()
+    if (scenario !== '无焦点点击') p.retry.focus()
+    if (scenario === '后台恢复') void p.refetch()
+    else p.click()
+    const other = p.search
+    if (scenario === '移到其他控件') { p.resize(1280); other.focus() }
+    if (scenario === '主动失焦到 body') p.body.focus()
+    await p.finish(scenario !== '再次失败')
+    expect(p.doc.activeElement.tag).toBe(scenario === '再次失败' ? 'button' : scenario === '移到其他控件' ? 'search' : 'body')
+    expect(p.select.props.disabled).toBe(scenario === '再次失败')
+    expect(p.api.listAlTypesApi).toHaveBeenCalledTimes(1)
+    expect(p.api.listAlDataApi).not.toHaveBeenCalled()
+  })
+
+  type Pane = Awaited<ReturnType<typeof mountTypePane>>
+  const changes: [string, (p: Pane) => void, number][] = [
+    ['离开', p => p.deactivate(), 0],
+    ['离开再返回', p => { p.deactivate(); p.activate() }, 1],
+    ['更换主体', p => { p.userStore.profile = { id: 'synthetic_other' } }, 0],
+    ['会话换代', p => p.bumpGeneration(8), 0],
+    ['登录已失效', p => { p.tokens.valid = false }, 0],
+    ['撤权再恢复', p => {
+      p.userStore.permissions = ['route:/home']
+      p.userStore.permissions = [...READ_PERMS]
+    }, 0],
+  ]
+  it.each(changes)('%s 后旧请求不接管焦点', async (_scenario, change, activationReads) => {
+    const p = await mountTypePane()
+    p.retry.focus()
+    p.click()
+    change(p)
+    await p.finish()
+    expect(p.doc.activeElement.tag).toBe('body')
+    expect(p.api.listAlTypesApi).toHaveBeenCalledTimes(1)
+    expect(p.api.listAlDataApi).toHaveBeenCalledTimes(activationReads)
   })
 })

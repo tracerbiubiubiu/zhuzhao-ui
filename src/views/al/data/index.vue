@@ -43,12 +43,12 @@
  */
 import { apiErrorBody, apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
-import { computed, onActivated, onDeactivated, onScopeDispose, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, onScopeDispose, reactive, ref, watch } from 'vue'
 import { useTableFit } from '@vea/hooks'
 import {
   ElAlert, ElButton, ElCard, ElCheckbox, ElDescriptions, ElDescriptionsItem, ElDialog, ElDrawer,
   ElEmpty, ElForm, ElFormItem, ElInput, ElInputNumber, ElMessage, ElMessageBox,
-  ElOption, ElOptionGroup, ElSelect, ElTable, ElTableColumn, ElTag,
+  ElOption, ElOptionGroup, ElSelect, ElTable, ElTableColumn, ElTag, type InputInstance, type SelectInstance,
 } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
@@ -72,6 +72,43 @@ const router = useRouter()
 //     UI 开只读存档入口：浏览/导出/删行清理放行，写入/导入/编辑随 409 门同步关闭）───
 const typesQuery = useQuery({ queryKey: ['al', 'types'], queryFn: listAlTypesApi })
 const typesError = computed(() => typesQuery.error?.value ? apiReadError(typesQuery.error.value) : '')
+const typeSelect = ref<SelectInstance>()
+const typeSearch = ref<InputInstance>()
+let pendingTypeRetry: { button: Element; removedWithFocus: boolean } | undefined
+
+// 查询可能在 refetch 返回前触发渲染。按钮卸载前区分焦点仍在按钮与用户已主动失焦到 body。
+function captureTypeRetryFocus() {
+  if (pendingTypeRetry) pendingTypeRetry.removedWithFocus = document.activeElement === pendingTypeRetry.button
+}
+
+function cancelTypeRetryFocus() {
+  if (!pendingTypeRetry) return
+  pendingTypeRetry = undefined
+  document.removeEventListener('focusin', cancelTypeRetryFocus, true)
+}
+
+async function retryTypes(event: MouseEvent) {
+  cancelTypeRetryFocus()
+  const button = document.activeElement
+  const attempt = button && button === event.currentTarget && readContextValid()
+    ? { button, removedWithFocus: false } : undefined
+  pendingTypeRetry = attempt
+  // 无缓存时告警可在请求开始就卸载。期间用户聚焦过其他位置，即使后来回到 body 也不接管。
+  if (attempt) document.addEventListener('focusin', cancelTypeRetryFocus, true)
+  try {
+    const result = await typesQuery.refetch()
+    if (!attempt || !result.isSuccess) return
+    await nextTick()
+    if (pendingTypeRetry !== attempt || !attempt.removedWithFocus || !readContextValid() || typesError.value) return
+    if (document.activeElement !== document.body && document.activeElement !== button) return
+    // 使用恢复时的实际布局，选取当前可见控件。focus 不触发选型。
+    const target = [typeSelect.value, typeSearch.value].find(control => control?.$el.getClientRects().length)
+    target?.focus()
+  } finally {
+    if (pendingTypeRetry === attempt) cancelTypeRetryFocus()
+  }
+}
+
 // 后台重读失败不撤掉已打开表单的字段定义；成功重读后才采用新 schema。
 const confirmedTypes = ref<AlTypeDef[]>([])
 watch([() => typesQuery.data.value, typesError], ([data, error]) => {
@@ -700,6 +737,7 @@ function openDetail(row: AlDataDoc) {
 }
 
 function invalidatePageTarget() {
+  cancelTypeRetryFocus()
   ++pageGeneration
   ++fetchSeq
   clearTimeout(filtTimer) // 撤销排队中的旧筛选防抖——离台/卸载/切上下文后到点不得发读
@@ -768,7 +806,7 @@ useTableFit(dataTable, () => list.value)
           <span class="font-semibold">活动类型</span>
         </template>
         <el-select
-          v-model="selectedType" class="al-type-select" filterable
+          ref="typeSelect" v-model="selectedType" class="al-type-select" filterable
           placeholder="选择类型" aria-label="选择活动类型"
           :disabled="!!typesError"
         >
@@ -779,8 +817,10 @@ useTableFit(dataTable, () => list.value)
             <el-option v-for="t in selectableDeprecated" :key="t.type_name" :label="`${t.type_name}（已废弃，只读）`" :value="t.type_name" />
           </el-option-group>
         </el-select>
-        <el-input v-model="typeFilter" class="al-type-search mb-2" placeholder="搜索类型" clearable size="small" />
-        <el-alert v-if="typesError" :title="typesError" type="error" :closable="false"><el-button size="small" @click="typesQuery.refetch()">重试</el-button></el-alert>
+        <el-input ref="typeSearch" v-model="typeFilter" class="al-type-search mb-2" placeholder="搜索类型" clearable size="small" />
+        <el-alert v-if="typesError" :title="typesError" type="error" :closable="false">
+          <el-button size="small" @click="retryTypes" @vue:before-unmount="captureTypeRetryFocus">重试</el-button>
+        </el-alert>
         <div v-else class="al-type-list">
           <template v-if="!typesQuery.isLoading.value && filteredTypes.length">
             <button
