@@ -1,6 +1,7 @@
 import * as vue from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import type { AlDataDoc, AlFieldDef, AlTypeDef } from '@/api/al'
+import { checkRoutePermission } from '@/router/routePermission'
 import { preparePage, setupPage, httpError } from '@/test/sfcHarness'
 import * as cursorPager from './cursorPager'
 import source from './index.vue?raw'
@@ -79,6 +80,9 @@ async function setup(schema = fields) {
     '@/api/al': api,
     '@/utils/datetime': {},
     './cursorPager': cursorPager,
+    '@/common/auth/tokenStorage': { getSessionGeneration: () => 1, onSessionGenerationChange: () => () => {} },
+    '@/store/modules/user': { useUserStore: () => ({ profile: { id: 'synthetic' }, permissions: ['activelist:data:read'] }) },
+    '@/router/routePermission': { checkRoutePermission },
   }
   const { page, lifecycle } = setupPage<Page>(source, libs)
   page.selectedType.value = 'synthetic_edit'

@@ -1,15 +1,18 @@
 import * as vue from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import type { AlCursor, AlDataDoc, AlFieldDef, AlTypeDef } from '@/api/al'
-import { deferred, httpError, preparePage, settle, setupPage } from '@/test/sfcHarness'
+import { checkRoutePermission } from '@/router/routePermission'
+import { deferred, httpError, preparePage, renderPage, settle, setupPage } from '@/test/sfcHarness'
 import * as cursorPager from './cursorPager'
 import source from './index.vue?raw'
 
 /**
- * AL 数据页失败恢复（Core 合同 phase6/frontend-page-family-detail.md §4——
+ * AL 数据页失败恢复与读取作用域（Core 合同 phase6/frontend-page-family-detail.md §4——
  * ALData_FailedRefreshRetainsSameContextRows / ALWrite_SaveSuccessRefreshFailureDoesNotRepeat）：
- * 同作用域刷新失败保留旧行并标「旧数据」，首读失败/成功空集/终态撤权分别展示；
- * 换类型/有效筛选/页号清旧行与作用域，防抖期间迟到旧响应不回填；写后回读失败重试只重读。
+ * 同作用域刷新失败保留旧行并标「旧数据」，首读失败/成功空集/确定失败分别展示；真暂态
+ * （网络/5xx/续期抖动）才保留；换类型/有效筛选/页号清旧行与作用域，防抖期间迟到旧响应
+ * 不回填；翻页/刷新/重试收敛到生效条件不发混合请求，失败重试按原参数重放只读不写；
+ * 读取作用域绑定会话代次/主体/路由读权（task/list readScope 同款现行信号），换代即清。
  */
 preparePage(source)
 
@@ -24,6 +27,9 @@ type ListPage = {
   cursorStack: vue.Ref<AlCursor[]>
   page: vue.Ref<number>
   filt: { q: string; field: string; value: string }
+  detailVisible: vue.Ref<boolean>
+  detailRow: vue.Ref<AlDataDoc | null>
+  openDetail(row: AlDataDoc): void
   scheduleFiltFetch(): void
   refresh(expectedDetailSession?: number): Promise<void>
   fetchPage(cursor: AlCursor | null): Promise<void>
@@ -42,12 +48,19 @@ function boundary(at: string): AlCursor {
   return { after_created_at: at, after_id: '1' }
 }
 type ListResult = { list: AlDataDoc[]; page_size: number; next_cursor: AlCursor | null }
+const READ_PERMS = ['route:/al/data', 'route:/home', 'activelist:data:read', 'activelist:data:write']
 
-// 编译并执行真实页面 setup；仅替换网络、路由和渲染依赖，保留 Vue 状态与页面提交逻辑。
-async function setup(overrides: { listAlDataApi?: ReturnType<typeof vi.fn> } = {}) {
+// 编译并执行真实页面 setup；仅替换网络、路由、会话和渲染依赖，保留 Vue 状态与页面提交逻辑。
+// routePermission 用仓内真实模块（纯函数，单语义不镜像）。模板组件按 setup 绑定解析，
+// 夹具须提供同名占位才能物化模板 VNode。
+async function setup({ perms = READ_PERMS, listAlDataApi }: { perms?: string[]; listAlDataApi?: ReturnType<typeof vi.fn> } = {}) {
+  const userStore = vue.reactive<{ profile: { id: string } | null; permissions: string[] }>({
+    profile: { id: 'u1' }, permissions: [...perms],
+  })
+  const gens = { value: 7, listeners: new Set<() => void>() }
   const api = {
     listAlTypesApi: vi.fn(),
-    listAlDataApi: overrides.listAlDataApi ?? vi.fn().mockResolvedValue({ list: [], page_size: 20, next_cursor: null }),
+    listAlDataApi: listAlDataApi ?? vi.fn().mockResolvedValue({ list: [], page_size: 20, next_cursor: null }),
     createAlDataApi: vi.fn().mockResolvedValue(row('9')),
     updateAlDataApi: vi.fn().mockResolvedValue(row('9')),
     deleteAlDataApi: vi.fn().mockResolvedValue(row('9')),
@@ -59,23 +72,82 @@ async function setup(overrides: { listAlDataApi?: ReturnType<typeof vi.fn> } = {
   const messages = { success: vi.fn(), info: vi.fn(), error: vi.fn(), warning: vi.fn() }
   const confirm = vi.fn().mockResolvedValue(undefined)
   const typesQuery = { data: vue.ref<{ list: AlTypeDef[]; total: number }>({ list: [definition], total: 1 }), error: vue.ref<unknown>(null), isLoading: vue.ref(false) }
+  const components: Record<string, unknown> = {
+    ElAlert: {}, ElButton: {}, ElCard: {}, ElCheckbox: {}, ElDescriptions: {}, ElDescriptionsItem: {},
+    ElDialog: {}, ElDrawer: {}, ElEmpty: {}, ElForm: {}, ElFormItem: {}, ElInput: {}, ElInputNumber: {},
+    ElOption: {}, ElSelect: {}, ElTable: {}, ElTableColumn: {}, ElTag: {},
+  }
   const libs: Record<string, unknown> = {
-    'element-plus': { ElMessage: messages, ElMessageBox: { confirm } },
+    'element-plus': { ElMessage: messages, ElMessageBox: { confirm }, ...components },
     'vue-router': { useRouter: () => ({}) },
     '@tanstack/vue-query': { useQuery: () => typesQuery },
     '@vea/hooks': { useTableFit() {} },
     '@/api/al': api,
     './cursorPager': cursorPager,
+    '@/common/auth/tokenStorage': {
+      getSessionGeneration: () => gens.value,
+      onSessionGenerationChange: (fn: () => void) => {
+        gens.listeners.add(fn)
+        return () => gens.listeners.delete(fn)
+      },
+    },
+    '@/store/modules/user': { useUserStore: () => userStore },
+    '@/router/routePermission': { checkRoutePermission },
   }
   const { page, lifecycle } = setupPage<ListPage>(source, libs)
   page.selectedType.value = 'synthetic_edit'
   await vue.nextTick()
   await settle()
-  return { page, api, messages, activate: () => lifecycle.activate() }
+  const bumpGeneration = (v: number) => {
+    gens.value = v
+    for (const fn of [...gens.listeners]) fn()
+  }
+  return { page, api, messages, userStore, bumpGeneration, activate: () => lifecycle.activate(), components }
+}
+
+/** 物化模板 VNode 子树（行级 slot 以合成 { row } 作用域展开，异常跳过）后按谓词取节点 */
+function findVNode(root: unknown, match: (v: { type?: unknown; props?: Record<string, unknown>; children?: unknown }) => boolean): { type?: unknown; props?: Record<string, unknown>; children?: unknown } | undefined {
+  const stack: unknown[] = [root]
+  while (stack.length) {
+    const node = stack.pop()
+    if (!node || typeof node !== 'object') continue
+    const v = node as { type?: unknown; props?: Record<string, unknown>; children?: unknown }
+    if (match(v)) return v
+    const kids = v.children
+    if (Array.isArray(kids)) stack.push(...(kids as unknown[]))
+    else if (kids && typeof kids === 'object') {
+      for (const [name, slot] of Object.entries(kids as Record<string, unknown>)) {
+        if (name !== '_' && typeof slot === 'function') {
+          let out: unknown
+          try { out = (slot as (scope?: unknown) => unknown)({ row: {} }) } catch { continue }
+          if (Array.isArray(out)) stack.push(...(out as unknown[]))
+          else stack.push(out)
+        }
+      }
+    }
+  }
+  return undefined
+}
+/** 节点自身或默认 slot 文本（模板文本编译为 text vnode；组件内容在 slot 函数里） */
+function hasText(text: string) {
+  return (v: { children?: unknown }) => {
+    if (Array.isArray(v.children) && (v.children as unknown[]).some((c) => typeof c === 'string' && c === text)) return true
+    if (v.children && typeof v.children === 'object' && !Array.isArray(v.children)) {
+      for (const [name, slot] of Object.entries(v.children as Record<string, unknown>)) {
+        if (name === '_' || typeof slot !== 'function') continue
+        let out: unknown
+        try { out = (slot as (scope?: unknown) => unknown)({ row: {} }) } catch { continue }
+        const flat = Array.isArray(out) ? (out as unknown[]) : [out]
+        if (flat.some((c) => typeof c === 'string' && c === text)) return true
+        if (flat.some((c) => typeof c === 'object' && c !== null && (c as { children?: unknown }).children === text)) return true
+      }
+    }
+    return false
+  }
 }
 
 describe('AL 数据页同作用域刷新失败保留旧行', () => {
-  it.each(['refresh', 'activate'] as const)('同一查询刷新遇暂态 503：保留旧行与该页分页并标旧数据；重试按当前页实际参数只重读（%s 入口）', async (entry) => {
+  it.each(['refresh', 'activate'] as const)('同一查询刷新遇暂态 503：保留旧行与该页分页并标旧数据；重试按失败请求原参数只重读（%s 入口）', async (entry) => {
     const { page, api, activate } = await setup()
     api.listAlDataApi.mockResolvedValueOnce({ list: [row('1'), row('2')], page_size: 20, next_cursor: boundary('t1') })
     await page.refresh()
@@ -94,7 +166,7 @@ describe('AL 数据页同作用域刷新失败保留旧行', () => {
     expect(page.nextCursor.value).toEqual(boundary('t1'))
     expect(page.page.value).toBe(1)
 
-    // 重试：以失败读取的当前页与实际参数重读（首页=无游标、无筛选），只读不写
+    // 重试：按失败请求原参数重放（首页=无游标、无筛选），只读不写
     api.listAlDataApi.mockClear().mockResolvedValueOnce({ list: [row('3')], page_size: 20, next_cursor: null })
     await page.retryList()
     expect(api.listAlDataApi).toHaveBeenCalledTimes(1)
@@ -103,6 +175,33 @@ describe('AL 数据页同作用域刷新失败保留旧行', () => {
     expect(page.list.value.map((r) => r.id)).toEqual(['3'])
     expect(page.listStale.value).toBe(false)
     expect(page.listError.value).toBe('')
+  })
+
+  it('刷新失败旧数据态模板可见：旧数据标记+重试入口+表格行绑定仍在', async () => {
+    const { page, api, components } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1'), row('2')], page_size: 20, next_cursor: boundary('t1') })
+    await page.refresh()
+    api.listAlDataApi.mockRejectedValueOnce(httpError(503, '合成暂态故障'))
+    await page.refresh()
+    expect(page.listStale.value).toBe(true)
+    const vnode = renderPage(source, page)
+    expect(findVNode(vnode, (v) => v.type === components.ElTag && hasText('旧数据')(v))).toBeTruthy()
+    expect(findVNode(vnode, (v) => v.type === components.ElButton && hasText('重试')(v))).toBeTruthy()
+    const table = findVNode(vnode, (v) => v.type === components.ElTable)
+    const boundRows = table?.props?.data as AlDataDoc[] | undefined
+    expect(boundRows?.map((r) => r.id)).toEqual(['1', '2'])
+    const errorAlert = findVNode(vnode, (v) => v.type === components.ElAlert && String((v.props as { title?: string } | undefined)?.title ?? '').includes('合成暂态故障'))
+    expect(errorAlert).toBeTruthy()
+  })
+
+  it('网络层错误（无 HTTP 响应）按真暂态：保留旧行并标旧数据', async () => {
+    const { page, api } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    api.listAlDataApi.mockRejectedValueOnce(new Error('合成网络故障'))
+    await page.refresh()
+    expect(page.list.value).toHaveLength(1)
+    expect(page.listStale.value).toBe(true)
   })
 
   it('暂态会话抖动（401+__sessionTransient）按暂态处理：保留旧行并标旧数据', async () => {
@@ -136,10 +235,10 @@ describe('AL 数据页同作用域刷新失败保留旧行', () => {
   })
 })
 
-describe('AL 数据页失败三态与终态撤权', () => {
+describe('AL 数据页失败三态与确定失败', () => {
   it('首读失败不显示无数据，重试成功空集清错误——错误/空集/旧数据三态区分', async () => {
     const listApi = vi.fn().mockRejectedValueOnce(httpError(503, '合成首读故障')).mockResolvedValue({ list: [], page_size: 20, next_cursor: null })
-    const { page } = await setup({ listAlDataApi: listApi })
+    const { page } = await setup({ perms: ['activelist:data:read'], listAlDataApi: listApi })
     expect(page.list.value).toEqual([])
     expect(page.listError.value).toContain('合成首读故障')
     expect(page.listStale.value).toBe(false)
@@ -149,13 +248,14 @@ describe('AL 数据页失败三态与终态撤权', () => {
     expect(page.listStale.value).toBe(false)
   })
 
-  it.each([401, 403, 404] as const)('终态 %s 读失败清旧行：错误保留但不标旧数据', async (status) => {
+  it.each([400, 422, 401, 403, 404] as const)('确定失败 %s 清旧行：错误保留但不标旧数据', async (status) => {
     const { page, api } = await setup()
     api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: boundary('t1') })
     await page.refresh()
     expect(page.list.value).toHaveLength(1)
-    api.listAlDataApi.mockRejectedValueOnce(httpError(status, '合成终态故障'))
+    api.listAlDataApi.mockRejectedValueOnce(httpError(status, '合成确定失败'))
     await page.refresh()
+    // 父提交红线：400/422 被非终态分支扩成暂态，旧行挂着「旧数据」
     expect(page.list.value).toEqual([])
     expect(page.listError.value).toBeTruthy()
     expect(page.listStale.value).toBe(false)
@@ -194,6 +294,23 @@ describe('AL 数据页作用域变更清旧行', () => {
     expect(api.listAlDataApi.mock.lastCall?.[1]).toMatchObject({ q: '另一个' })
   })
 
+  it('未成对的 field 草稿不算不同查询：生效读取失败仍保留旧行', async () => {
+    vi.useFakeTimers()
+    const { page, api } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    // 只选了字段没填值——发送参数与当前行作用域相同（成对条件才进请求），是同一查询
+    api.listAlDataApi.mockRejectedValueOnce(httpError(503, '合成同查询故障'))
+    page.filt.field = 'name'
+    page.scheduleFiltFetch()
+    vi.advanceTimersByTime(300)
+    await settle()
+    // 父提交红线：作用域含未发送的 field，同查询失败被当换范围清行
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true })
+    expect(page.list.value.map((r) => r.id)).toEqual(['1'])
+    expect(page.listStale.value).toBe(true)
+  })
+
   it('筛选防抖期间旧响应先到不回填：迟到响应不得代表新有效范围', async () => {
     vi.useFakeTimers()
     const { page, api } = await setup()
@@ -221,6 +338,108 @@ describe('AL 数据页作用域变更清旧行', () => {
     expect(page.list.value.map((r) => r.id)).toEqual(['2'])
     expect(page.listError.value).toBe('')
     expect(page.listStale.value).toBe(false)
+  })
+})
+
+describe('AL 数据页请求参数即作用域（防混合请求）', () => {
+  it('防抖草稿未生效时翻下一页：按生效条件+游标请求，不发新筛选配旧游标', async () => {
+    vi.useFakeTimers()
+    const { page, api } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: boundary('t1') })
+    await page.refresh()
+    page.filt.q = '草稿新筛选'
+    page.scheduleFiltFetch()
+    page.goNext()
+    await settle()
+    // 父提交红线：现场滤值配旧游标发出混合请求
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, after_created_at: 't1', after_id: '1' })
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('2')], page_size: 20, next_cursor: null })
+    vi.advanceTimersByTime(300)
+    await settle()
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, q: '草稿新筛选' })
+    expect(page.list.value.map((r) => r.id)).toEqual(['2'])
+  })
+
+  it('失败的第 2 页重试：按失败请求原参数重放（含两游标字段），草稿不混入', async () => {
+    const { page, api } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: boundary('t1') })
+    await page.refresh()
+    api.listAlDataApi.mockRejectedValueOnce(httpError(503, '合成第 2 页故障'))
+    page.goNext()
+    await settle()
+    expect(page.list.value).toEqual([])
+    expect(page.listError.value).toContain('合成第 2 页故障')
+    // 失败后编辑筛选（防抖未到——尚未生效），重试不得把草稿配进原游标
+    page.filt.q = '草稿'
+    // 重试一：仍失败——重放参数与失败请求一致（含两游标字段），草稿不混入
+    // （父提交红线：重试从可变滤值重拼，发出草稿+旧游标的混合请求）
+    api.listAlDataApi.mockRejectedValueOnce(httpError(503, '合成第 2 页故障'))
+    await page.retryList()
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, after_created_at: 't1', after_id: '1' })
+    expect(page.listError.value).toContain('合成第 2 页故障')
+    // 重试二：交付——仍按原参数，行与页号落位
+    api.listAlDataApi.mockClear().mockResolvedValueOnce({ list: [row('2')], page_size: 20, next_cursor: null })
+    await page.retryList()
+    expect(api.listAlDataApi.mock.lastCall?.[1]).toEqual({ page_size: 20, include_deleted: true, after_created_at: 't1', after_id: '1' })
+    expect(page.list.value.map((r) => r.id)).toEqual(['2'])
+    expect(page.page.value).toBe(2)
+  })
+})
+
+describe('AL 数据页读取作用域（会话代次/主体/路由读权）', () => {
+  it('同类型同筛选下账号切换（会话换代）：旧行与旧详情立即清空，旧在途回包不得采用；新会话经正常入口可读', async () => {
+    const { page, api, userStore, bumpGeneration } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    page.openDetail(page.list.value[0])
+    expect(page.detailVisible.value).toBe(true)
+    // 旧会话的刷新在途
+    const late = deferred<ListResult>()
+    api.listAlDataApi.mockReturnValueOnce(late.promise)
+    const inflight = page.refresh()
+    // 账号切换：会话拆除换代 + 新主体经正常登录载入
+    bumpGeneration(8)
+    userStore.profile = { id: 'u2' }
+    await vue.nextTick()
+    // 父提交红线：无换代监听，旧行与旧详情原样挂着
+    expect(page.list.value).toEqual([])
+    expect(page.detailVisible.value).toBe(false)
+    expect(page.detailRow.value).toBeNull()
+    expect(page.listError.value).toBe('')
+    // 旧请求迟到：不得采用（父提交红线：回填进新会话页面）
+    late.resolve({ list: [row('late')], page_size: 20, next_cursor: null })
+    await settle()
+    await inflight
+    expect(page.list.value).toEqual([])
+    // 新会话经正常入口（刷新）仍可成功读
+    api.listAlDataApi.mockClear().mockResolvedValueOnce({ list: [row('9')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    expect(page.list.value.map((r) => r.id)).toEqual(['9'])
+  })
+
+  it('读取授权撤回（页未卸载）：行立即清空且不发新读；恢复经正常入口可读；仅写权限丢失不清行', async () => {
+    const { page, api, userStore } = await setup()
+    api.listAlDataApi.mockResolvedValueOnce({ list: [row('1')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    expect(page.list.value).toHaveLength(1)
+    // 撤回 route:/al/data（route 码族存在——精确撤权，非降级形态）
+    userStore.permissions = ['route:/home', 'activelist:data:read', 'activelist:data:write']
+    await vue.nextTick()
+    // 父提交红线：无读权信号监听，旧行原样保留
+    expect(page.list.value).toEqual([])
+    expect(api.listAlDataApi).toHaveBeenCalledTimes(2) // 撤回不补发新读
+    // 恢复授权也不自动发读；经正常入口重读成功
+    userStore.permissions = [...READ_PERMS]
+    await vue.nextTick()
+    expect(api.listAlDataApi).toHaveBeenCalledTimes(2)
+    api.listAlDataApi.mockClear().mockResolvedValueOnce({ list: [row('8')], page_size: 20, next_cursor: null })
+    await page.refresh()
+    expect(page.list.value.map((r) => r.id)).toEqual(['8'])
+    // 仅写权限丢失不误当读撤权：行保留
+    userStore.permissions = ['route:/al/data', 'route:/home', 'activelist:data:read']
+    await settle()
+    expect(page.list.value.map((r) => r.id)).toEqual(['8'])
+    expect(api.listAlDataApi).toHaveBeenCalledTimes(1) // 恢复后经正常入口重读，仍无自动补读
   })
 })
 
