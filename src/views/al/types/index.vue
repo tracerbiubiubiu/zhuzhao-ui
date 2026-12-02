@@ -8,6 +8,7 @@
  * - 废弃=幂等危险操作（deprecated 后数据写门关闭）；历史抽屉按 op/version 展示
  */
 import { apiErrorBody, apiReadError } from '@/utils/apiError'
+import { getSessionGeneration, isLoggedIn, onSessionGenerationChange, SessionChangedError } from '@/common/auth/tokenStorage'
 import { formatDateTime } from '@/utils/datetime'
 import { computed, onDeactivated, onScopeDispose, reactive, ref, watch} from 'vue'
 import { useTableFit } from '@vea/hooks'
@@ -22,14 +23,97 @@ import {
   deprecateAlTypeApi, evolveAlTypeApi, listAlTypeHistoryApi, listAlTypesApi,
   registerAlTypeApi, type AlFieldDef, type AlTypeDef, type AlTypeHistoryRow,
 } from '@/api/al'
+import { deniedGuardedQueryFn, readDeniedStopsRetry, useQueryReadState } from '@/utils/queryReadState'
+import { checkRoutePermission } from '@/router/routePermission'
+import { useUserStore } from '@/store/modules/user'
 
 // keep-alive 契约：name=动态路由名（菜单 code al_types，组件路径 al/types/index）
 defineOptions({ name: 'al_types' })
 
 const queryClient = useQueryClient()
-const typesQuery = useQuery({ queryKey: ['al', 'types'], queryFn: listAlTypesApi })
-const typesError = computed(() => typesQuery.error?.value ? apiReadError(typesQuery.error.value) : '')
-const rows = computed(() => typesError.value ? [] : typesQuery.data.value?.list ?? [])
+
+// ─── 读取作用域（al/data readScope 同款现行信号，task/list 同源）───
+// 管理页读键 = ['al','types', 会话代次/主体/路由读码]：范围入键，由正常 TanStack 键
+// 隔离完成换号/撤权清显与两页并存——与数据页既有 ['al','types']（al/data/index.vue
+// 同键）独立，撤权只清本页旧管理键条目、不动数据页结果；写成功沿既有 ['al','types']
+// 前缀失效，管理页与数据页保持现行写后刷新。读写码含码族未就绪降级，写权限
+// type:manage 不作读门槛。守卫发出前生效（enabled + queryFn 入口拦截：撤权后自动
+// 重试不再触 API）；发起→回包间隙范围变化不落位旧回包（请求层旧身份已改写
+// SessionChangedError，此处兜底非会话信号）；撤权后同账号恢复以新成功为准。
+const userStore = useUserStore()
+const sessionGeneration = ref(getSessionGeneration())
+const stopGenerationWatch = onSessionGenerationChange(() => { sessionGeneration.value = getSessionGeneration() })
+onScopeDispose(stopGenerationWatch)
+const canReadTypes = computed(() => checkRoutePermission({ path: '/al/types' }, userStore.permissions).allow)
+/** 读发送与采用前提（al/data readContextValid 同款）：会话有效且路由读权仍在 */
+function readContextValid(): boolean {
+  return isLoggedIn() && canReadTypes.value
+}
+const typesScope = computed(() => JSON.stringify([sessionGeneration.value, userStore.profile?.id, canReadTypes.value]))
+const typesKey = computed(() => ['al', 'types', typesScope.value])
+
+/** 真暂态读失败（al/data isTransientReadError 同口径）：网络层无响应、5xx、续期抖动
+ *  401（请求层 __sessionTransient 标记）。仅这三类同范围保留旧行标「旧数据」；
+ *  400/404 等确定失败与拒绝一律清旧行。 */
+function isTransientReadError(err: unknown): boolean {
+  const e = err as { response?: { status?: number }; __sessionTransient?: boolean } | null
+  const status = e?.response?.status
+  if (status === undefined) return true
+  if (status === 401) return !!e?.__sessionTransient
+  return status >= 500
+}
+
+const typesQuery = useQuery({
+  queryKey: typesKey,
+  enabled: canReadTypes,
+  queryFn: (context) => deniedGuardedQueryFn(queryClient, context.queryKey, async () => {
+    // 发出前守卫兜底：在途重试在撤权后再触发时不触 API
+    if (!readContextValid()) throw new SessionChangedError()
+    const scope = typesScope.value
+    const data = await listAlTypesApi()
+    if (scope !== typesScope.value || !readContextValid()) throw new SessionChangedError()
+    return data
+  })(context),
+  retry: readDeniedStopsRetry(),
+})
+// 共享读态守卫兜底键取挂载时范围快照；范围化后的拒绝清理由按实际键的逐次守卫承载
+const typesRead = useQueryReadState(
+  {
+    data: computed(() => typesQuery.data.value?.list),
+    dataUpdatedAt: computed(() => typesQuery.dataUpdatedAt.value),
+    error: computed(() => typesQuery.error.value),
+  },
+  queryClient,
+  ['al', 'types', typesScope.value],
+)
+/** 确定性读失败（非暂态，含拒绝/400/404）：保留原清行/错误语义，不保行不标旧 */
+const deterministicReadError = computed(() => {
+  const err = typesQuery.error.value
+  return !!err && !isTransientReadError(err)
+})
+const typesError = computed(() => {
+  const err = typesQuery.error.value
+  if (!err) return ''
+  return deterministicReadError.value ? apiReadError(err) : typesRead.error.value
+})
+const rows = computed(() => deterministicReadError.value ? [] : typesRead.rows.value)
+/** 同范围回读暂态失败且已有成功快照——警告级「旧数据」标陈旧；首读失败/确定性失败为错误级 */
+const typesStale = computed(() =>
+  !deterministicReadError.value && typesRead.hasSnapshot.value && !!typesQuery.error.value)
+
+// 确定性读失败收口（仅本键）：作废旧快照——此后同范围暂态失败不得复活已作废数据
+watch(deterministicReadError, (bad) => {
+  if (!bad) return
+  queryClient.getQueryCache().find({ queryKey: typesKey.value, exact: true })
+    ?.setState({ data: undefined, dataUpdatedAt: 0 })
+}, { flush: 'sync' })
+
+// 范围变化即清旧管理键条目（exact 仅本页键——不动数据页 ['al','types'] 与其他范围）；
+// 键切换由 TanStack 承载：新键无数据自动读，旧行不跨范围暴露，无需手工同步门控
+watch(typesScope, (_next, prev) => {
+  queryClient.cancelQueries({ queryKey: ['al', 'types', prev], exact: true })
+  queryClient.removeQueries({ queryKey: ['al', 'types', prev], exact: true })
+}, { flush: 'sync' })
 // 类型清单客户端筛选（筛选规范：关键字匹配类型名 + 状态过滤；即时生效）
 const typeFilter = ref('')
 const typeStatusFilter = ref<'' | 'active' | 'deprecated'>('')
@@ -51,6 +135,7 @@ const filteredRows = computed(() =>
 )
 
 function refresh() {
+  // 写成功沿既有前缀失效：管理键与数据页 ['al','types'] 保持现行写后刷新
   queryClient.invalidateQueries({ queryKey: ['al', 'types'] })
 }
 
@@ -271,11 +356,20 @@ useTableFit(typesTable, () => rows.value)
           <el-option label="已废弃" value="deprecated" />
         </el-select>
         <span class="text-xs text-gray-400">筛选即时生效</span>
+        <!-- 同范围回读暂态失败且已有成功清单：标旧数据供重试（错误不冒充零条） -->
+        <el-tag v-if="typesStale" size="small" type="warning" data-testid="al-types-stale">旧数据</el-tag>
         <el-button v-permission="'activelist:type:manage'" type="primary" size="small" class="ml-auto !mr-0" @click="openCreate">注册类型</el-button>
       </div>
-      <el-alert v-if="typesError" :title="typesError" type="error" :closable="false"><el-button size="small" @click="typesQuery.refetch()">重试</el-button></el-alert>
+      <el-alert v-if="typesError" :title="typesError" :type="typesStale ? 'warning' : 'error'" :closable="false"><el-button size="small" @click="typesQuery.refetch()">重试</el-button></el-alert>
+      <!-- 首次成功前不挂未知零条的表格分页：仅真实首读/重试在途（isLoading）给本页普通可见
+           加载文字（role=status，无渐显遮罩），失败即上方错误+可操作重试；停用闲置（如挂载中
+           撤读权后无在途新读）不渲染任何虚假加载 -->
+      <div v-if="!typesRead.hasSnapshot.value && !typesError && typesQuery.isLoading.value" role="status" data-testid="al-types-loading" class="py-10 text-center text-sm text-gray-400">
+        正在读取活动类型…
+      </div>
+      <template v-else-if="typesRead.hasSnapshot.value">
       <div class="min-h-0 flex-initial">
-        <el-table ref="typesTable" :data="pagedTypeRows" v-loading="typesQuery.isLoading.value" row-key="type_name" height="100%">
+        <el-table v-if="pagedTypeRows.length" ref="typesTable" :data="pagedTypeRows" v-loading="typesQuery.isLoading.value" row-key="type_name" height="100%">
         <template #empty>
           <el-empty v-if="!typesError && !typesQuery.isLoading.value" description="暂无活动类型——「注册类型」创建，或调整筛选" :image-size="60" />
         </template>
@@ -307,7 +401,12 @@ useTableFit(typesTable, () => rows.value)
             >废弃</el-button>
           </template>
         </el-table-column>
-      </el-table>
+        </el-table>
+        <!-- 可见空（成功空集/已读清单筛选无匹配）提示外置——不在固定高表体空块内被裁切；
+             文字与「注册类型」现行入口不变 -->
+        <div v-if="!pagedTypeRows.length" class="py-10 text-center text-sm text-gray-400">
+          暂无活动类型——「注册类型」创建，或调整筛选
+        </div>
       </div>
 
       <!-- 面板型分页（钉右+total 必显——分页统一约定；2026-10-29 击穿阈值整改） -->
@@ -318,6 +417,7 @@ useTableFit(typesTable, () => rows.value)
           layout="total, sizes, prev, pager, next"
         />
       </div>
+      </template>
     </el-card>
 
     <!-- 注册/演进共用编辑器 -->
