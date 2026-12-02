@@ -5,6 +5,8 @@ import { resolveViewComponent } from '@/store/modules/permissionRoutes'
 import * as contracts from '@/api/risk/contracts'
 import * as riskReads from './riskReads'
 import * as riskWrites from './riskWrites'
+import * as riskAssociations from './riskAssociations'
+import * as tokenStorage from '@/common/auth/tokenStorage'
 import type { RiskReader, RiskReceiptDto, RiskState, RiskViewDto, RiskWriter } from '@/api/risk/contracts'
 import source from './index.vue?raw'
 
@@ -53,7 +55,7 @@ const receiptOf = (operationId: string, command: RiskReceiptDto['command'], stat
 })
 const components = Object.fromEntries([
   'ElAlert', 'ElButton', 'ElCard', 'ElCheckbox', 'ElDatePicker', 'ElDescriptions', 'ElDescriptionsItem', 'ElDialog',
-  'ElDrawer', 'ElEmpty', 'ElForm', 'ElFormItem', 'ElInput', 'ElOption', 'ElSelect', 'ElTag',
+  'ElDrawer', 'ElEmpty', 'ElForm', 'ElFormItem', 'ElInput', 'ElOption', 'ElPagination', 'ElSelect', 'ElTag',
 ].map(name => [name, { name }]))
 const ProTable = { name: 'ProTable' }
 
@@ -188,11 +190,14 @@ function setup(buttonCodes: string[], options: { reader?: RiskReader, writer?: R
         hasRoute: (path: string) => routes.value.includes(path),
       }),
     },
+    '@/common/auth/tokenStorage': tokenStorage,
     '@/api/risk/contracts': contracts,
     '@/api/risk': { riskHttpReader: reader, riskHttpWriter: writer },
+    '@/api/risk/associations': { listRiskAssociationsApi: vi.fn(), associateRisksApi: vi.fn() },
     '@/api/risk/operationKey': { newRiskOperationId: () => `op-${String(++opSeq).padStart(2, '0')}` },
     './riskReads': riskReads,
     './riskWrites': riskWrites,
+    './riskAssociations': riskAssociations,
   }, props)
   const render = () => renderPage(source, page, props)
   const cardBody = (): VNode[] => findNode(render(), node => node.type === components.ElCard)!.children.default()
