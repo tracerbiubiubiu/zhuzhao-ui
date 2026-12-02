@@ -8,6 +8,15 @@ import messageSource from './message/center/index.vue?raw'
 import * as roster from './MyOrg/rosterSession'
 import * as cursor from './al/data/cursorPager'
 import { compareInt64Desc } from '@/utils/int64'
+import { checkRoutePermission } from '@/router/routePermission'
+
+// al 数据页 setup 现依赖会话/主体/路由读权信号（task/list readScope 同款）——静态同登录夹具
+const alSessionLibs = {
+  '@/common/auth/tokenStorage': { getSessionGeneration: () => 1, isLoggedIn: () => true, onSessionGenerationChange: () => () => {} },
+  '@/store/modules/user': { useUserStore: () => ({ profile: { id: 'synthetic' }, permissions: ['activelist:data:read'] }) },
+  '@/router/routePermission': { checkRoutePermission },
+  '@/components/TagsView/tagRefresh': { registerTagRefresh: () => () => {} },
+};;
 
 [homeSource, orgSource, alSource, messageSource].forEach(preparePage)
 
@@ -55,7 +64,7 @@ describe('窄范围失败与成功空态', () => {
   })
   it('活动数据失败保留持续错误，重试空集清错误', async () => {
     const api = { listAlDataApi: vi.fn().mockRejectedValueOnce(httpError(403)).mockResolvedValueOnce({ list: [], page_size: 20, next_cursor: null }) }
-    const { page } = setupPage(alSource, { '@/api/al': api, './cursorPager': cursor, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) }, '@tanstack/vue-query': { useQuery: () => query() } })
+    const { page } = setupPage(alSource, { '@/api/al': api, './cursorPager': cursor, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) }, '@tanstack/vue-query': { useQuery: () => query() }, ...alSessionLibs })
     page.selectedType.value = 'synthetic'
     await settle()
     expect(page.listError?.value ?? '').toContain('无权')
@@ -106,7 +115,7 @@ describe('窄范围失败与成功空态', () => {
 it('活动类型读取失败保留最近定义，与成功无匹配分开', async () => {
   const types = query()
   types.data.value = { list: [{ type_name: 'stale', status: 'active', fields: [], created_at: '' }] }
-  const { page } = setupPage(alSource, { '@/api/al': {}, './cursorPager': cursor, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) }, '@tanstack/vue-query': { useQuery: () => types } })
+  const { page } = setupPage(alSource, { '@/api/al': {}, './cursorPager': cursor, 'element-plus': {}, 'vue-router': { useRouter: () => ({}) }, '@tanstack/vue-query': { useQuery: () => types }, ...alSessionLibs })
   expect(page.allTypes.value).toHaveLength(1)
   types.isError.value = true
   types.error.value = httpError(403)

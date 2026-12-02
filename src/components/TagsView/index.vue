@@ -11,6 +11,7 @@
   import { usePermissionStore } from '@/store/modules/permission'
   import { createTagView, useTagsViewStore, type TagView } from '@/store/modules/tagsView'
   import { filterAffixTags } from './helper'
+  import { lookupTagRefresh } from './tagRefresh'
 
   const prefixCls = 'v-tags-view'
   const { t } = useI18n()
@@ -109,6 +110,20 @@
 
   const refreshTag = async (view?: TagView) => {
     if (!view) return
+
+    // 页内刷新通道（仅当前活跃页签且页面已登记——页签栏按钮与页签菜单同入口）：
+    // 由页面按其当前生效条件自读一次，不清 keep-alive 缓存、不走 /redirect 重入；
+    // 读失败由页面既有失败恢复（旧数据/重试）承载，不自动回退重入。
+    // 未登记路由保持原 /redirect 刷新分支不变；非当前页签不拦原行为。
+    const hook = isActive(view) ? lookupTagRefresh(view.name) : undefined
+    if (hook) {
+      try {
+        await hook()
+      } catch {
+        // 页内刷新异常由页面状态承载，不回退 /redirect（避免读失败后再整页重挂）
+      }
+      return
+    }
 
     tagsViewStore.removeCachedView(view.name)
     await nextTick()

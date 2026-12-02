@@ -12,6 +12,22 @@
  *   软删本就放行），写入/导入/编辑随 409 门同步隐藏
  * - 2026-10-12 两栏改版：类型选择由下拉改**左右双栏**（左类型清单分组+搜索，右数据区）——
  *   类型全集与废弃态一眼可见；废弃只读/门控语义不变
+ * - 2026-12-03 失败恢复（合同 §4）：同作用域刷新失败保留旧行与该页分页并标「旧数据」+
+ *   重试（按失败请求原参数只读重放，不重写）；首读失败/成功空集/确定失败分别展示，
+ *   真暂态（网络/5xx/401 续期抖动）才保留；换类型/有效筛选/页号先清旧行与作用域，
+ *   翻页/刷新收敛到生效条件防混合请求，防抖期间迟到旧响应不回填。行作用域=类型+
+ *   实际发送参数+会话三维快照（会话代次/主体/路由读权，task/list readScope 同款现行
+ *   信号）——换代即清旧行与旧详情引用并失效在途，撤权不补发新读。读发送/采用前校验
+ *   会话+读权（撤权/换代作废排队中的旧筛选防抖与迟到回包），失效清行后空态须有已
+ *   成功读取（rowsScope）才显示，不以「暂无数据」冒充成功空集
+ * - 2026-12-03 页签刷新页内通道：当前页签「重新加载」（按钮/菜单同入口，TagsView
+ *   tagRefresh 注册表中转）不清缓存不重入，沿精确已生效类型/真实筛选/当前页/原游标
+ *   只重读一次；登记随实例释放，未接入路由保持原 /redirect 分支
+ * - 2026-12-03 生效读快照（issuedScope）：发起即替换、成败不变——首读失败页的页签
+ *   刷新/翻页/返回仍沿已生效类型/筛选/游标整体，不回退未生效草稿；换号/撤权清空
+ * - 2026-12-03 加载时无行（含无已确认行与已确认空集再刷新）不挂载空表格（EP 默认
+ *   空态文字「暂无数据」透过遮罩可见），只显示明确加载状态；成功空集/有行/失败
+ *   展示不变
  */
 import { apiErrorBody, apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
@@ -29,6 +45,10 @@ import {
   listAlTypesApi, restoreAlDataApi, updateAlDataApi,
   type AlCursor, type AlDataDoc, type AlFieldDef, type AlTypeDef,
 } from '@/api/al'
+import { getSessionGeneration, isLoggedIn, onSessionGenerationChange } from '@/common/auth/tokenStorage'
+import { registerTagRefresh } from '@/components/TagsView/tagRefresh'
+import { checkRoutePermission } from '@/router/routePermission'
+import { useUserStore } from '@/store/modules/user'
 import { popCursor, pushCursor, resetCursor } from './cursorPager'
 
 // keep-alive 契约：name=动态路由名（菜单 code al_data，组件路径 al/data/index）
@@ -81,49 +101,144 @@ function fieldTypeLabel(t: AlFieldDef['type']): string {
 const list = ref<AlDataDoc[]>([])
 const listLoading = ref(false)
 const listError = ref('')
+/** 旧数据标记：同作用域刷新失败保留旧行时置位（重试成功或作用域变更即清除） */
+const listStale = ref(false)
 const pageSize = ref(20)
 const nextCursor = ref<AlCursor | null>(null)
 /** 页栈：stack[k-1]=第 k 页末 cursor——上一页弹栈、下一页压栈（纯函数见 cursorPager） */
 const cursorStack = ref<AlCursor[]>([])
 const page = computed(() => cursorStack.value.length + 1)
 
+/** 行作用域（frontend-page-family-detail §4 上下文键）：类型+实际发送参数（page_size/
+ *  include_deleted/q/成对 field/value/两个精确游标字段）+会话三维快照。刷新失败只有作用域
+ *  完全相同才保留旧行；换作用域先清行——失败或迟到回包不得把跨作用域内容留下
+ *  （未成对的 field/value 草稿不进请求=同一查询，不构成新作用域）。 */
+interface ListRowsScope { type: string; params: Record<string, unknown>; session: string }
+const rowsScope = ref<ListRowsScope | null>(null)
+/** 生效读取快照：发起即替换（无论成败——首读失败页的页签刷新/翻页/返回同样沿已生效
+ *  条件，不依赖是否有成功行，不回退未生效草稿）；换号/撤权即清空，不借旧依据 */
+const issuedScope = ref<ListRowsScope | null>(null)
+/** 失败读取快照：重试按失败请求的原类型+原参数原页重放（只读——不重放任何业务写） */
+const lastFailedRead = ref<{ type: string; params: Record<string, unknown> } | null>(null)
+function sameRowsScope(a: ListRowsScope | null, b: ListRowsScope | null): boolean {
+  return !!a && !!b && a.type === b.type && a.session === b.session
+    && JSON.stringify(a.params) === JSON.stringify(b.params)
+}
+/** 真暂态读失败：网络层无响应、5xx 服务端暂不可用、401 续期抖动（请求层 __sessionTransient
+ *  标记，errorBehavior §3.3 同源）。仅这三类在同作用域保留旧行标「旧数据」；400/422/403/404
+ *  等确定失败一律清旧行。 */
+function isTransientReadError(err: unknown): boolean {
+  const e = err as { response?: { status?: number }; __sessionTransient?: boolean } | null
+  const status = e?.response?.status
+  if (status === undefined) return true
+  if (status === 401) return !!e?.__sessionTransient
+  return status >= 500
+}
+/** 发送参数唯一构造出口：q 与成对 field/value 才进请求——作用域与比较均以实际发送为准 */
+function buildListParams(filter: { q: string; field: string; value: string }, size: number, cursor: AlCursor | null): Record<string, unknown> {
+  return {
+    page_size: size,
+    include_deleted: true,
+    ...(filter.q ? { q: filter.q } : {}),
+    ...(filter.field && filter.value ? { field: filter.field, value: filter.value } : {}),
+    ...(cursor ? { after_created_at: cursor.after_created_at, after_id: cursor.after_id } : {}),
+  }
+}
+const liveFilter = () => ({ q: filt.q, field: filt.field, value: filt.value })
+/** 翻页/刷新/重试/页签重载收敛到当前生效读取快照（issuedScope 的实际发送筛选——发起
+ *  即替换，不依赖是否有成功行）——防抖草稿不参与，防止新筛选配旧游标的混合请求；
+ *  尚无任何已发起读取时（上下文新建）用现行草稿。 */
+function effectiveFilter(): { q: string; field: string; value: string } {
+  const params = issuedScope.value?.params as { q?: string; field?: string; value?: string } | undefined
+  return params ? { q: params.q ?? '', field: params.field ?? '', value: params.value ?? '' } : liveFilter()
+}
+/** 现行草稿下的作用域：迟到回包采用资格的判定基准（防抖草稿未生效即不代表当前范围） */
+function currentLiveScope(): ListRowsScope {
+  return {
+    type: selectedType.value,
+    params: buildListParams(liveFilter(), pageSize.value, cursorStack.value[cursorStack.value.length - 1] ?? null),
+    session: currentSessionScope(),
+  }
+}
+
 // 审计修复（2026-09-30 P2）：切类型竞态守卫（ticket/create 的 fieldsSeq 同款）——
 // 旧类型在途响应后到不得覆盖新选中类型
 let fetchSeq = 0
-async function fetchPage(cursor: AlCursor | null) {
-  if (!selectedType.value) return
+/** replay=失败重试的重放读取：请求即当前生效范围的原样重发，采纳只受 seq 守卫
+ *  （任何应用域变化都经 fetchPage 触发 seq 递增，迟到重放自动弃置）——防抖草稿不参与。 */
+async function fetchWithParams(type: string, params: Record<string, unknown>, replay = false) {
+  if (!type || !readContextValid()) return // 撤权/会话失效后不发读——排队中的旧筛选防抖到点同样拦下
   const seq = ++fetchSeq
+  const reqScope: ListRowsScope = { type, params, session: currentSessionScope() }
+  issuedScope.value = reqScope // 发起即替换生效读快照（成败不变——范围不符不借旧依据）
+  const retryingRows = sameRowsScope(reqScope, rowsScope.value)
   listLoading.value = true
   listError.value = ''
+  listStale.value = false
+  if (!retryingRows) {
+    // 换作用域读取（类型/筛选/页号/会话变化）：先清旧行与该页已知分页，防相反时序回包填回旧内容
+    list.value = []
+    nextCursor.value = null
+    rowsScope.value = null
+  }
   try {
-    const res = await listAlDataApi(selectedType.value, {
-      page_size: pageSize.value,
-      include_deleted: true,
-      ...(filt.q ? { q: filt.q } : {}),
-      ...(filt.field && filt.value ? { field: filt.field, value: filt.value } : {}),
-      ...(cursor ? { after_created_at: cursor.after_created_at, after_id: cursor.after_id } : {}),
-    })
-    if (seq !== fetchSeq) return // 已切别的类型——弃置过期响应
+    const res = await listAlDataApi(type, params)
+    if (seq !== fetchSeq) return // 已有更新请求在途——弃置过期响应
+    if (!readContextValid()) return // 发起→回包间隙撤权/换代（watcher 已 bump seq，此处兜底）不得落位
+    if (!replay && !sameRowsScope(reqScope, currentLiveScope())) return // 发起后防抖期间筛选已改——响应不代表当前有效范围
     list.value = res.list
     pageSize.value = res.page_size
     nextCursor.value = res.next_cursor
+    rowsScope.value = reqScope
+    lastFailedRead.value = null // 读取已成功落位，失败重试参数作废
   } catch (err) {
     if (seq !== fetchSeq) return
-    list.value = []
-    listError.value = apiReadError(err)
-    nextCursor.value = null
+    if (!replay && !sameRowsScope(reqScope, currentLiveScope())) return // 防抖草稿已变——旧读失败不再代表当前范围
+    lastFailedRead.value = { type, params }
+    if (isTransientReadError(err) && retryingRows && list.value.length) {
+      // 同作用域刷新失败：保留旧行与该页已知分页状态，标「旧数据」供重试——错误不冒充零条
+      listError.value = apiReadError(err)
+      listStale.value = true
+    } else {
+      // 首次失败/确定失败/撤权查无/作用域已变：清旧行——错误与「无数据」空态区分展示
+      list.value = []
+      nextCursor.value = null
+      rowsScope.value = null
+      listError.value = apiReadError(err)
+    }
   } finally {
     if (seq === fetchSeq) listLoading.value = false
   }
 }
 
+function fetchPage(cursor: AlCursor | null) {
+  return fetchWithParams(selectedType.value, buildListParams(liveFilter(), pageSize.value, cursor))
+}
+
+/** 失败重试：按失败请求原参数重放（只读——不重放任何业务写） */
+function retryList() {
+  const failed = lastFailedRead.value
+  if (failed) return fetchWithParams(failed.type, failed.params, true)
+  return fetchPage(cursorStack.value[cursorStack.value.length - 1] ?? null)
+}
+
+/** 页签「重新加载」（当前页签页内通道，TagsView 中转——按钮与页签菜单同入口）：
+ *  沿精确已生效类型/真实筛选参数/当前页/原游标只重读一次，不清缓存不重入；
+ *  replay 通道——请求即当前生效范围的原样重发，防抖草稿不参与读取与采纳（草稿
+ *  实际生效必经 fetchPage 递增 seq，旧回包届时自动弃置）；暂态失败沿同作用域
+ *  保留旧行标旧数据，页内重试精确重发原读 */
+function reloadCurrentView() {
+  if (!selectedType.value) return
+  return fetchWithParams(selectedType.value, buildListParams(effectiveFilter(), pageSize.value, cursorStack.value[cursorStack.value.length - 1] ?? null), true)
+}
+
 function goNext() {
   if (!nextCursor.value) return
-  fetchPage(pushCursor(cursorStack.value, { ...nextCursor.value }))
+  fetchWithParams(selectedType.value, buildListParams(effectiveFilter(), pageSize.value, pushCursor(cursorStack.value, { ...nextCursor.value })))
 }
 
 function goPrev() {
-  fetchPage(popCursor(cursorStack.value))
+  fetchWithParams(selectedType.value, buildListParams(effectiveFilter(), pageSize.value, popCursor(cursorStack.value)))
 }
 
 // ─── 搜索/筛选（2026-10-28：q 全标量字段模糊 + 字段/值精确——后端同批交付）───
@@ -159,14 +274,18 @@ watch(selectedType, () => {
   fetchPage(null)
 })
 
-function refresh(expectedDetailSession = detailSession) {
+/** filterScope='applied'（默认）收敛到生效条件（写后回读等）；'visible' 用现行输入框
+ *  可见筛选——keep-alive 返回时排队防抖已被离台取消，激活读取即补上本轮生效条件，
+ *  页面不再停留在旧行+新筛选的混合状态。 */
+function refresh(expectedDetailSession = detailSession, filterScope: 'applied' | 'visible' = 'applied') {
   // 刷新回首页（cursor 可能因写入漂移——保守重置）
   resetCursor(cursorStack.value)
   if (expectedDetailSession === detailSession) {
     detailVisible.value = false
     detailRow.value = null
   }
-  return fetchPage(null)
+  const filter = filterScope === 'visible' ? liveFilter() : effectiveFilter()
+  return fetchWithParams(selectedType.value, buildListParams(filter, pageSize.value, null))
 }
 
 // ─── 新增/编辑（schema 驱动表单）───
@@ -567,6 +686,7 @@ function openDetail(row: AlDataDoc) {
 function invalidatePageTarget() {
   ++pageGeneration
   ++fetchSeq
+  clearTimeout(filtTimer) // 撤销排队中的旧筛选防抖——离台/卸载/切上下文后到点不得发读
   listLoading.value = false
   invalidateForm()
   formVisible.value = false
@@ -574,8 +694,46 @@ function invalidatePageTarget() {
   detailRow.value = null
 }
 watch(selectedType, invalidatePageTarget, { flush: 'sync' })
+
+// ─── 读取作用域（task/list readScope 同款现行信号）───
+// 会话代次经既有接缝 onSessionGenerationChange 镜像为响应式（onScopeDispose 退订）；
+// 主体与 /al/data 路由读取授权取 user store 现值（checkRoutePermission——仅写权限丢失
+// 不在此列，不误当读撤权）。任一变化即清旧行/游标/失败重试参数与旧详情引用并失效在途
+// （sync 先于旧回包采用）——撤权不补发新读；新会话/恢复授权经正常入口（刷新/重选类型）
+// 重读成功。同登录同权限的 keep-alive 返回不受影响，旧行保留语义不变。
+const userStore = useUserStore()
+const sessionGeneration = ref(getSessionGeneration())
+const stopGenerationWatch = onSessionGenerationChange(() => { sessionGeneration.value = getSessionGeneration() })
+onScopeDispose(stopGenerationWatch)
+const canReadAlData = computed(() => checkRoutePermission({ path: '/al/data' }, userStore.permissions).allow)
+/** 读发送与采用前提（task 页 canProactiveRead 同款现行判定）：会话有效且路由读权仍在 */
+function readContextValid(): boolean {
+  return isLoggedIn() && canReadAlData.value
+}
+function currentSessionScope(): string {
+  return JSON.stringify([sessionGeneration.value, userStore.profile?.id, canReadAlData.value])
+}
+// 页签「重新加载」页内通道登记（内存级，随实例作用域释放；未接入路由保持原 /redirect 刷新；
+// 不持久化、不跨身份保留数据——换代/撤权清行由上方 watcher 承载）
+const releaseTagRefresh = registerTagRefresh('al_data', reloadCurrentView)
+onScopeDispose(releaseTagRefresh)
+function invalidateDataScope() {
+  ++fetchSeq
+  resetCursor(cursorStack.value)
+  list.value = []
+  listError.value = ''
+  listStale.value = false
+  listLoading.value = false
+  nextCursor.value = null
+  rowsScope.value = null
+  issuedScope.value = null // 换号/撤权：生效读快照一并作废，不借旧依据
+  lastFailedRead.value = null
+  invalidatePageTarget()
+}
+watch([sessionGeneration, () => userStore.profile?.id, canReadAlData], invalidateDataScope, { flush: 'sync' })
+
 onActivated(() => {
-  if (selectedType.value) void refresh()
+  if (selectedType.value) void refresh(detailSession, 'visible')
 })
 onDeactivated(invalidatePageTarget)
 onScopeDispose(invalidatePageTarget)
@@ -698,11 +856,17 @@ useTableFit(dataTable, () => list.value)
           <el-button size="small" @click="resetFilt">重置</el-button>
         </div>
 
-        <el-alert v-if="selectedType && listError" :title="listError" type="error" :closable="false"><el-button size="small" @click="fetchPage(cursorStack[cursorStack.length - 1] ?? null)">重试</el-button></el-alert>
-        <el-empty v-if="selectedType && !listLoading && !listError && !list.length" description="暂无数据">
+        <el-alert v-if="selectedType && listError" :title="listError" type="error" :closable="false">
+          <el-tag v-if="listStale" size="small" type="warning" data-testid="al-data-stale">旧数据</el-tag>
+          <el-button size="small" @click="retryList">重试</el-button>
+        </el-alert>
+        <el-empty v-if="selectedType && rowsScope && !listLoading && !listError && !list.length" description="暂无数据">
           <el-button v-if="!isDeprecated" v-permission="'activelist:data:write'" type="primary" @click="openCreate">写入首条</el-button>
         </el-empty>
-        <template v-else-if="selectedType && !listError">
+        <!-- 加载时无行（含已确认空集再刷新）只显示加载提示，不挂载空表格：EP 空表格
+             默认渲染 locale el.table.emptyText「暂无数据」且透过加载遮罩可见；
+             确实存在旧行的表格与成功空集提示/首条写、失败重试保持原展示 -->
+        <template v-else-if="selectedType && list.length">
           <!-- min-h-0 flex-1 + height 100%：表格吃满剩余视口内部滚动（fill 链，与 ProTable 同款） -->
           <div class="min-h-0 flex-initial">
             <el-table ref="dataTable" :data="list" v-loading="listLoading" row-key="id" :row-class-name="rowClass" height="100%" @row-click="openDetail">
@@ -743,6 +907,16 @@ useTableFit(dataTable, () => list.value)
           </div>
         </div>
         </template>
+        <!-- 加载文字为普通可见元素（不依赖 v-loading 淡入——快速返回时短暂只画空白）；
+             role=status 区域内文字即朗读内容，不另加 aria-label 重复 -->
+        <div
+          v-else-if="selectedType && listLoading"
+          class="al-data-loading flex items-center justify-center"
+          role="status"
+          data-testid="al-data-loading"
+        >
+          <span class="text-sm text-gray-400">正在加载数据…</span>
+        </div>
       </el-card>
     </div>
 
@@ -899,6 +1073,9 @@ useTableFit(dataTable, () => list.value)
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+}
+.al-data-loading {
+  min-height: 160px;
 }
 .al-type-group {
   padding: 2px 4px;
