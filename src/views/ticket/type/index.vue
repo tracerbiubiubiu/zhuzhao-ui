@@ -13,7 +13,7 @@
  *   编辑框说明与S3a保持一致：实际流转受权限/条件/校验器约束；审批节点仍属S3b
  * - 乐观锁：类型/模板 version 回传 CAS（可省略——管理页应带上），409 → 保留草稿并提示重新读取
  */
-import { computed, nextTick, onBeforeUnmount, onDeactivated, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onDeactivated, reactive, ref, shallowRef, watch } from 'vue'
 import { useTableFit } from '@vea/hooks'
 import { compareInt64Desc } from '@/utils/int64'
 import { usePermission } from '@/common/auth'
@@ -49,6 +49,7 @@ import { stuckStates } from '@/components/FlowGraphDesigner/lint'
 import { DEFAULT_STATES, DEFAULT_TRANSITIONS, type Adjacency } from '@/components/FlowGraphDesigner/types'
 import { buildTransitionMeta, splitTransitionMeta, type MetaDraft } from './transitionMeta'
 import { createDefinitionPublication } from './definitionPublication'
+import { claimDialogFocus, currentFocusOwner, holdFocusBelongs, holdFocusWhileBusy, trapContainerOf } from './publishFocus'
 
 // keep-alive 契约：name=动态路由名（菜单 code ticket_type_manage）
 defineOptions({ name: 'ticket_type_manage' })
@@ -114,6 +115,53 @@ const publication = createDefinitionPublication({
 const publicationState = publication.state
 onDeactivated(publication.close)
 onBeforeUnmount(publication.close)
+
+// ─── 发布弹框异步焦点衔接（回包后按钮被禁用/随视图替换，焦点落 BODY → Tab 漏进背景导航）───
+// Tab 循环与 Esc 还焦原行「发布规则」仍由 el-dialog 内置 focus-trap 负责；这里分两段：
+// - 起手（saving/planning 0→1）：DOM 更新前先确认原焦点归属本弹框容器（此刻旧按钮
+//   仍在树上；重新预览是 v-if 移除，patch 后 detached 必然不再 belongs），nextTick
+//   后复核仍是同一可见、在途弹框且容器未换（关闭/切换目标即放弃），再按禁用/移除
+//   形态且无人接焦时把焦点临时放到 dialogContentRef 根元素（.el-dialog，tabindex=-1
+//   的真实 trap 容器）——等待期 Tab/Shift+Tab 事件经容器委托监听由组件 trap 处理；
+//   初开时原入口在框外，不接管，仍让原 focus-trap 记住入口。
+// - 安定（1→0）：焦点已丢失（BODY/空）或停在该容器上时交给该态主控件（拒绝/预览
+//   失败→重新预览、就绪/待核实→确认、告警→复核框、成功→关闭）；框内用户已定位的
+//   其他有效焦点保留，他框持有不动；ref 缺失或主控件禁用不算已转焦。
+const publishDialogRef = shallowRef<{ dialogContentRef?: { $el?: unknown } } | null>(null)
+const publishCloseRef = shallowRef<unknown>(null)
+const publishRePreviewRef = shallowRef<unknown>(null)
+const publishConfirmRef = shallowRef<unknown>(null)
+const publishWarningsRef = shallowRef<unknown>(null)
+
+function publishTrapContainer(): unknown {
+  return trapContainerOf(publishDialogRef.value)
+}
+
+watch(() => publicationState.saving, (now, was) => {
+  if (was === now) return
+  void (now ? holdPublishFocus('saving') : claimPublishFocus())
+})
+watch(() => publicationState.planning, (now, was) => {
+  if (was === now) return
+  void (now ? holdPublishFocus('planning') : claimPublishFocus())
+})
+
+async function holdPublishFocus(busy: 'saving' | 'planning') {
+  const owner = currentFocusOwner()
+  const container = publishTrapContainer()
+  if (!holdFocusBelongs(container, owner)) return
+  await nextTick()
+  if (publishTrapContainer() !== container) return
+  holdFocusWhileBusy(publicationState, busy, container, owner, currentFocusOwner())
+}
+
+async function claimPublishFocus() {
+  await nextTick()
+  claimDialogFocus(publicationState, {
+    close: publishCloseRef.value, rePreview: publishRePreviewRef.value,
+    confirm: publishConfirmRef.value, warnings: publishWarningsRef.value,
+  }, currentFocusOwner(), publishTrapContainer())
+}
 
 function publishedVersionText(row: TicketTypeManagementRow): string {
   const baseline = readPublicationBaseline(row)
@@ -713,8 +761,9 @@ useTableFit(tplTable, () => pagedTplRows.value)
     </el-card>
 
     <el-dialog
-      :model-value="publicationState.visible" title="发布流程规则" width="620px"
+      :model-value="publicationState.visible" title="发布流程规则" width="min(620px, calc(100% - 24px))"
       :close-on-click-modal="false" :close-on-press-escape="!publicationState.saving" :show-close="!publicationState.saving"
+      ref="publishDialogRef"
       @update:model-value="visible => { if (!visible) publication.close() }"
     >
       <div class="max-h-[420px] overflow-auto space-y-3" :aria-busy="publicationState.planning || publicationState.saving">
@@ -732,7 +781,7 @@ useTableFit(tplTable, () => pagedTplRows.value)
           </template>
           <el-alert v-for="(issue, index) in publicationState.plan.errors" :key="index" :title="issue.message" type="error" :closable="false" show-icon />
           <el-alert v-for="(warning, index) in publicationState.plan.warnings" :key="index" :title="warning.message" type="warning" :closable="false" show-icon />
-          <el-checkbox v-if="publicationState.plan.warnings.length && !publicationState.uncertain" v-model="publicationState.warningsAccepted" :disabled="publicationState.saving">我已核对并接受这些发布告警</el-checkbox>
+          <el-checkbox v-if="publicationState.plan.warnings.length && !publicationState.uncertain" v-model="publicationState.warningsAccepted" ref="publishWarningsRef" :disabled="publicationState.saving">我已核对并接受这些发布告警</el-checkbox>
         </template>
         <el-alert v-if="publicationState.error" :title="publicationState.error" type="error" :closable="false" show-icon />
         <p v-if="publicationState.uncertain" class="break-all">原操作号 {{ publicationState.operationId }}</p>
@@ -745,14 +794,14 @@ useTableFit(tplTable, () => pagedTplRows.value)
         </template>
       </div>
       <template #footer>
-        <el-button :disabled="publicationState.saving" @click="publication.close()">关闭</el-button>
+        <el-button ref="publishCloseRef" :disabled="publicationState.saving" @click="publication.close()">关闭</el-button>
         <el-button
           v-if="(publicationState.error || publicationState.plan?.errors.length) && !publicationState.uncertain" v-permission="definitionPublicationPermission"
-          :disabled="publicationState.planning" @click="publication.refresh()"
+          ref="publishRePreviewRef" :disabled="publicationState.planning" @click="publication.refresh()"
         >刷新后重新预览</el-button>
         <el-button
           v-if="!publicationState.receipt" v-permission="definitionPublicationPermission" type="primary"
-          :disabled="!publication.canSubmit()" :loading="publicationState.saving" @click="publication.submit()"
+          ref="publishConfirmRef" :disabled="!publication.canSubmit()" :loading="publicationState.saving" @click="publication.submit()"
         >{{ publicationState.uncertain ? '用原操作号重试' : '确认发布' }}</el-button>
       </template>
     </el-dialog>
