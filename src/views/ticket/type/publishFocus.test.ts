@@ -220,6 +220,29 @@ describe('页面局部 Tab 边界（EP 非键盘焦点原因不回绕的补位�
     expect(container.removeEventListener).toHaveBeenCalledWith('keydown', handler)
   })
 
+  it('监听以容器为 this 挂载与卸载（DOM 方法 this 守卫）', () => {
+    const first = makeNode('关闭')
+    const last = makeNode('确认发布')
+    const container = makeContainer([first, last])
+    const thisLog: unknown[] = []
+    const origAE = container.addEventListener
+    const origRE = container.removeEventListener
+    container.addEventListener = vi.fn(function (this: unknown, type: string, handler: (e: unknown) => void) {
+      thisLog.push(this)
+      origAE.call(container, type, handler)
+    })
+    container.removeEventListener = vi.fn(function (this: unknown, type: string, handler: (e: unknown) => void) {
+      thisLog.push(this)
+      origRE.call(container, type, handler)
+    })
+    const handle = attachTabBoundary(container)!
+    handle.detach()
+    expect(container.addEventListener).toHaveBeenCalled()
+    expect(container.removeEventListener).toHaveBeenCalled()
+    expect(thisLog.length).toBe(2)
+    expect(thisLog.every((t) => t === container), 'attach/detach 的 this 必须是容器本身').toBe(true)
+  })
+
   it('修饰键与非 Tab 键忽略；无 addEventListener 的容器拒绝挂载', () => {
     const first = makeNode('关闭')
     const last = makeNode('确认发布')

@@ -217,9 +217,10 @@ export function attachTabBoundary(
     event.preventDefault?.()
     if (typeof wrapTo.focus === 'function') wrapTo.focus()
   }
-  const { addEventListener: on, removeEventListener: off } = target
-  on('keydown', onKeydown)
-  return { detach: () => off('keydown', onKeydown) }
+  // DOM 方法必须以容器为 this 调用——解构裸调用会把监听错挂（this=undefined）。
+  const detach = target.removeEventListener.bind(target)
+  target.addEventListener('keydown', onKeydown)
+  return { detach: () => detach('keydown', onKeydown) }
 }
 
 /**

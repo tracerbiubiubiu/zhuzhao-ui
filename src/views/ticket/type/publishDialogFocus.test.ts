@@ -37,7 +37,8 @@ afterEach(() => scopes.splice(0).forEach(scope => scope.stop()))
  * - 像素与真实浏览器行为（390×844 可见性、真实 Tab/Esc）由独立浏览器验收负责，
  *   本文件不宣称像素或浏览器实测。
  */
-function publishFixture() {
+function publishFixture(opts?: { controlledTicks?: boolean }) {
+  const pendingTicks: Array<() => void> = []
   // 保焦与容器解析走真实实现（容器接焦必须真发生），只打桩认焦记录与焦点注入。
   const focusBridge = {
     ...publishFocusReal,
@@ -57,7 +58,19 @@ function publishFixture() {
     publishDefinitionApi: vi.fn(async () => receipt),
   }
   const libs: Record<string, unknown> = {
-    vue: { ...vue, onDeactivated: () => {}, onBeforeUnmount: () => {} }, '@vea/hooks': { useTableFit: () => {} },
+    vue: {
+      ...vue,
+      onDeactivated: () => {}, onBeforeUnmount: () => {},
+      ...(opts?.controlledTicks ? {
+      nextTick: (fn?: () => void) => {
+        let done!: () => void
+        const p = new Promise<void>((resolve) => { done = resolve })
+        pendingTicks.push(() => { done(); fn?.() })
+        return p
+      },
+    } : {}),
+    },
+    '@vea/hooks': { useTableFit: () => {} },
     '@/utils/int64': { compareInt64Desc: () => 0 },
     'element-plus': elementPlusLib,
     '@tanstack/vue-query': { useQueryClient: () => ({ invalidateQueries: vi.fn() }), useQuery: () => ({ data: vue.ref([]) }) },
@@ -73,7 +86,7 @@ function publishFixture() {
     './transitionMeta': meta, './publishFocus': focusBridge,
   }
   const { page } = setupPage(source, libs as never)
-  return { page, api, publicationApi, focusBridge }
+  return { page, api, publicationApi, focusBridge, pendingTicks, flushTicks: () => { while (pendingTicks.length) pendingTicks.shift()!() } }
 }
 
 /** 断言前取最近一次认焦接线调用（state 为活 reactive 对象，读值以断言时刻为准）。 */
@@ -398,6 +411,27 @@ describe('发布流程规则弹框（受控模板断言）', () => {
     page.publication.close()
     await settle()
     expect(container.removeEventListener, '弹框关闭即卸载').toHaveBeenCalled()
+  })
+
+  it('关框后到点的挂载回调复核 visible：不把边界挂到隐藏容器上', async () => {
+    const { page, flushTicks } = publishFixture({ controlledTicks: true })
+    const container = {
+      tagName: 'DIV', className: 'el-dialog', tabIndex: -1,
+      querySelectorAll: () => [],
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }
+    ;(page as any).publishDialogRef.value = { dialogContentRef: { $el: container } }
+    ;(page as any).publication.state.visible = true
+    await settle()
+    expect(container.addEventListener, '可见时挂载已排队但尚未执行（受控 nextTick）').not.toHaveBeenCalled()
+    page.publication.close()
+    await settle()
+    flushTicks()
+    expect(container.addEventListener, '关框后到点的挂载回调必须复核 visible 并放弃').not.toHaveBeenCalled()
+    ;(page as any).publication.state.visible = true
+    await settle()
+    flushTicks()
+    expect(container.addEventListener, '再次可见时照常挂载').toHaveBeenCalled()
   })
 
   it('Esc 与关闭协议保持：在途禁 Esc/隐关闭，空闲允许（受控模板断言）', async () => {
