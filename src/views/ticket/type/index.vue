@@ -146,6 +146,8 @@ watch(() => publicationState.visible, (visible) => {
   publishTabBoundary.value = null
   if (!visible) return
   void nextTick().then(() => {
+    // 关框若先于此回调到点（v-show 容器并不卸载），复核可见后再挂。
+    if (!publicationState.visible) return
     publishTabBoundary.value = attachTabBoundary(publishTrapContainer(), { getOwner: currentFocusOwner })
   })
 })
