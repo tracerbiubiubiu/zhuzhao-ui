@@ -49,7 +49,7 @@ import { stuckStates } from '@/components/FlowGraphDesigner/lint'
 import { DEFAULT_STATES, DEFAULT_TRANSITIONS, type Adjacency } from '@/components/FlowGraphDesigner/types'
 import { buildTransitionMeta, splitTransitionMeta, type MetaDraft } from './transitionMeta'
 import { createDefinitionPublication } from './definitionPublication'
-import { claimDialogFocus, currentFocusOwner, holdFocusBelongs, holdFocusWhileBusy, trapContainerOf } from './publishFocus'
+import { attachTabBoundary, claimDialogFocus, currentFocusOwner, holdFocusBelongs, holdFocusWhileBusy, trapContainerOf } from './publishFocus'
 
 // keep-alive 契约：name=动态路由名（菜单 code ticket_type_manage）
 defineOptions({ name: 'ticket_type_manage' })
@@ -133,9 +133,23 @@ const publishRePreviewRef = shallowRef<unknown>(null)
 const publishConfirmRef = shallowRef<unknown>(null)
 const publishWarningsRef = shallowRef<unknown>(null)
 
-function publishTrapContainer(): unknown {
+function publishTrapContainer(): ReturnType<typeof trapContainerOf> {
   return trapContainerOf(publishDialogRef.value)
 }
+
+// 页面局部 Tab 边界：EP trap 在 pointer 焦点原因（鼠标开框+程序化认焦）下不回绕边缘
+// Tab，首次按键即漏框落 BODY；此监听只挂在本弹框容器上做补位回绕，随容器卸载。
+// el-dialog 组件随页面只挂载一次，模板 ref 不会在开框时变化——挂载时机跟 visible 走。
+const publishTabBoundary = shallowRef<{ detach: () => void } | null>(null)
+watch(() => publicationState.visible, (visible) => {
+  publishTabBoundary.value?.detach()
+  publishTabBoundary.value = null
+  if (!visible) return
+  void nextTick().then(() => {
+    publishTabBoundary.value = attachTabBoundary(publishTrapContainer(), { getOwner: currentFocusOwner })
+  })
+})
+onBeforeUnmount(() => publishTabBoundary.value?.detach())
 
 watch(() => publicationState.saving, (now, was) => {
   if (was === now) return
