@@ -375,6 +375,31 @@ describe('发布流程规则弹框（受控模板断言）', () => {
     })
   })
 
+  it('页面局部 Tab 边界接线：容器挂监听并回绕，ref 清空时卸载', async () => {
+    const { page, focusBridge } = publishFixture()
+    const close = { tagName: 'BUTTON', className: 'el-button', textContent: '关闭', tabIndex: 0, disabled: false, focus: vi.fn() }
+    const confirm = { tagName: 'BUTTON', className: 'el-button', textContent: '确认发布', tabIndex: 0, disabled: false, focus: vi.fn() }
+    const container = {
+      tagName: 'DIV', className: 'el-dialog', tabIndex: -1,
+      querySelectorAll: (selector: string) => (selector === '*' ? [close, confirm] : []),
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }
+    ;(page as any).publishDialogRef.value = { dialogContentRef: { $el: container } }
+    await openPlan(page)
+    await settle()
+    const registered = container.addEventListener.mock.calls.filter(([type]) => type === 'keydown')
+    expect(registered.length, '边界应挂到容器').toBeGreaterThan(0)
+    const handler = registered[0][1] as (e: unknown) => void
+    focusBridge.currentFocusOwner.mockReturnValue(confirm)
+    const leakEvent = { key: 'Tab', shiftKey: false, defaultPrevented: false, preventDefault: vi.fn() }
+    handler(leakEvent)
+    expect(leakEvent.preventDefault, 'EP 未回绕时边界补位').toHaveBeenCalledOnce()
+    expect(close.focus).toHaveBeenCalledOnce()
+    page.publication.close()
+    await settle()
+    expect(container.removeEventListener, '弹框关闭即卸载').toHaveBeenCalled()
+  })
+
   it('Esc 与关闭协议保持：在途禁 Esc/隐关闭，空闲允许（受控模板断言）', async () => {
     const { page, publicationApi } = publishFixture()
     await openPlan(page)

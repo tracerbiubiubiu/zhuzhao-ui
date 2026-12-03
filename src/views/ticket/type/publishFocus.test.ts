@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  claimDialogFocus, currentFocusOwner, firstFocusable, holdFocusBelongs, holdFocusWhileBusy, isActionLostFocus,
-  primaryAfterSettle, trapContainerOf, type PublishFocusStateView,
+  attachTabBoundary, claimDialogFocus, currentFocusOwner, firstFocusable, holdFocusBelongs, holdFocusWhileBusy,
+  isActionLostFocus, primaryAfterSettle, tabWrapTarget, trapContainerOf, type PublishFocusStateView,
 } from './publishFocus'
 
 const state = (overrides: Partial<PublishFocusStateView>): PublishFocusStateView => ({
@@ -64,6 +64,9 @@ describe('trap 容器解析与动作失焦判定', () => {
   it('从 ElDialog 已暴露的 dialogContentRef 解析根元素，缺失即 null', () => {
     const root = { focus: vi.fn() }
     expect(trapContainerOf({ dialogContentRef: { $el: root } })).toBe(root)
+    // expose 代理不解除已暴露的 ref——真实形态是 { dialogContentRef: ref(value=组件实例) }
+    expect(trapContainerOf({ dialogContentRef: { value: { $el: root } } })).toBe(root)
+    expect(trapContainerOf({ dialogContentRef: { value: null } })).toBeNull()
     expect(trapContainerOf({ dialogContentRef: null })).toBeNull()
     expect(trapContainerOf({})).toBeNull()
     expect(trapContainerOf(null)).toBeNull()
@@ -152,6 +155,88 @@ describe('等待期保焦：patch 前归属、patch 后复核（容器 tabindex=
     expect(holdFocusWhileBusy(state({ saving: true }), 'saving', null, owner, null)).toBe(false)
     expect(holdFocusWhileBusy(state({ saving: true }), 'saving', { contains: () => true }, owner, null)).toBe(false)
     expect(root.focus).not.toHaveBeenCalled()
+  })
+})
+
+describe('页面局部 Tab 边界（EP 非键盘焦点原因不回绕的补位）', () => {
+  function makeNode(text: string, extra: Record<string, unknown> = {}) {
+    return { tagName: 'BUTTON', className: 'el-button', textContent: text, tabIndex: 0, disabled: false, focus: vi.fn(), ...extra }
+  }
+  function makeContainer(nodes: ReturnType<typeof makeNode>[]) {
+    return {
+      tagName: 'DIV', className: 'el-dialog', tabIndex: -1,
+      querySelectorAll: (selector: string) => (selector === '*' ? nodes : []),
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }
+  }
+
+  it('末位 Tab 回绕首位、首位 Shift+Tab 回绕末位', () => {
+    const first = makeNode('关闭')
+    const last = makeNode('确认发布')
+    const root = makeContainer([first, last])
+    expect(tabWrapTarget(root, last, false)).toBe(first)
+    expect(tabWrapTarget(root, first, true)).toBe(last)
+    expect(tabWrapTarget(root, first, false)).toBeNull()
+    expect(tabWrapTarget(root, last, true)).toBeNull()
+  })
+
+  it('中间元素不回绕（浏览器自然序仍在框内），禁用与隐藏输入不计入', () => {
+    const first = makeNode('关闭')
+    const disabledMid = makeNode('确认发布', { disabled: true })
+    const hiddenInput = makeNode('x', { tagName: 'INPUT', type: 'hidden', tabIndex: 0 })
+    const last = makeNode('重新预览')
+    const root = makeContainer([first, disabledMid, hiddenInput, last])
+    expect(tabWrapTarget(root, first, false)).toBeNull()
+    expect(tabWrapTarget(root, last, true)).toBeNull()
+    expect(tabWrapTarget(root, last, false)).toBe(first)
+    expect(tabWrapTarget(root, first, true)).toBe(last)
+  })
+
+  it('空焦点序（在途全禁用）回容器自身，正反方向一致', () => {
+    const root = makeContainer([])
+    expect(tabWrapTarget(root, root, false)).toBe(root)
+    expect(tabWrapTarget(root, root, true)).toBe(root)
+  })
+
+  it('容器监听：末位 Tab preventDefault 并回绕首位；EP 已回绕（defaultPrevented）时不重复', () => {
+    const first = makeNode('关闭')
+    const last = makeNode('确认发布')
+    const container = makeContainer([first, last])
+    const handle = attachTabBoundary(container, { getOwner: () => last })
+    expect(handle).not.toBeNull()
+    expect(container.addEventListener).toHaveBeenCalledWith('keydown', expect.any(Function))
+    const handler = container.addEventListener.mock.calls.find(([type]) => type === 'keydown')![1] as (e: unknown) => void
+    const leakEvent = { key: 'Tab', shiftKey: false, defaultPrevented: false, preventDefault: vi.fn() }
+    handler(leakEvent)
+    expect(leakEvent.preventDefault).toHaveBeenCalledOnce()
+    expect(first.focus).toHaveBeenCalledOnce()
+    expect(last.focus).not.toHaveBeenCalled()
+    first.focus.mockClear()
+    const wrappedEvent = { key: 'Tab', shiftKey: false, defaultPrevented: true, preventDefault: vi.fn() }
+    handler(wrappedEvent)
+    expect(wrappedEvent.preventDefault).not.toHaveBeenCalled()
+    expect(first.focus).not.toHaveBeenCalled()
+    handle!.detach()
+    expect(container.removeEventListener).toHaveBeenCalledWith('keydown', handler)
+  })
+
+  it('修饰键与非 Tab 键忽略；无 addEventListener 的容器拒绝挂载', () => {
+    const first = makeNode('关闭')
+    const last = makeNode('确认发布')
+    const container = makeContainer([first, last])
+    const handle = attachTabBoundary(container, { getOwner: () => last })!
+    const handler = container.addEventListener.mock.calls.find(([type]) => type === 'keydown')![1] as (e: unknown) => void
+    for (const bad of [
+      { key: 'Escape', shiftKey: false, defaultPrevented: false, preventDefault: vi.fn() },
+      { key: 'Tab', shiftKey: false, altKey: true, defaultPrevented: false, preventDefault: vi.fn() },
+    ]) {
+      handler(bad)
+      expect(bad.preventDefault).not.toHaveBeenCalled()
+    }
+    handle!.detach()
+    expect(attachTabBoundary(null)).toBeNull()
+    expect(attachTabBoundary({ focus: vi.fn() })).toBeNull()
+    void last
   })
 })
 
