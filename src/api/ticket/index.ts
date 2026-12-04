@@ -106,9 +106,18 @@ export interface TicketTypeRow {
   has_custom_fields: boolean
 }
 
-export async function listTicketTypesApi(): Promise<TicketTypeRow[]> {
+export interface ListTicketTypesOptions {
+  includeInactive?: boolean
+}
+
+export function listTicketTypesApi(): Promise<TicketTypeRow[]>
+export function listTicketTypesApi(options: ListTicketTypesOptions): Promise<TicketTypeRow[]>
+export async function listTicketTypesApi(options?: ListTicketTypesOptions): Promise<TicketTypeRow[]> {
   // 响应为 {types:[...]} 包装（gin.H——与其他裸数组端点不同）
-  const data = await request.get('/api/v1/ticket-types')
+  const url = options?.includeInactive === true
+    ? '/api/v1/ticket-types?include_inactive=true'
+    : '/api/v1/ticket-types'
+  const data = await request.get(url)
   return ((data as unknown as { types?: TicketTypeRow[] })?.types ?? [])
 }
 

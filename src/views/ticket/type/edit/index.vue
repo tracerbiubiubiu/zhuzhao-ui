@@ -625,7 +625,7 @@ function saveErrorMessage(err: unknown, zone: string): string {
 async function refreshRowMeta(expectedVersion?: number): Promise<boolean> {
   let types: TicketTypeFullRow[]
   try {
-    types = (await listTicketTypesApi()) as TicketTypeFullRow[]
+    types = (await listTicketTypesApi({ includeInactive: true })) as TicketTypeFullRow[]
   } catch {
     concurrentStale.value = true
     return false
@@ -662,7 +662,7 @@ async function reReadPending() {
   reReadingPending.value = true
   wsState.loading = true
   try {
-    const types = (await listTicketTypesApi()) as TicketTypeFullRow[]
+    const types = (await listTicketTypesApi({ includeInactive: true })) as TicketTypeFullRow[]
     const current = types.find((t) => t.code === typeCode.value)
     if (!current || !Number.isSafeInteger(current.version) || current.version < 1) throw new Error('类型读取失败')
     const fields = await getTicketTypeFieldsApi(typeCode.value)
@@ -744,7 +744,7 @@ async function reloadLockedZones() {
     }
     wsState.loading = true
     try {
-      const types = (await listTicketTypesApi()) as TicketTypeFullRow[]
+      const types = (await listTicketTypesApi({ includeInactive: true })) as TicketTypeFullRow[]
       const current = types.find((t) => t.code === typeCode.value)
       if (!current || !Number.isSafeInteger(current.version) || current.version < 1) throw new Error('类型读取失败')
       const fields = await getTicketTypeFieldsApi(typeCode.value)
@@ -846,7 +846,7 @@ async function reReadAll() {
     }
     wsState.loading = true
     try {
-      const types = (await listTicketTypesApi()) as TicketTypeFullRow[]
+      const types = (await listTicketTypesApi({ includeInactive: true })) as TicketTypeFullRow[]
       const current = types.find((t) => t.code === typeCode.value)
       if (!current || !Number.isSafeInteger(current.version) || current.version < 1) throw new Error('类型读取失败')
       const fields = await getTicketTypeFieldsApi(typeCode.value)
@@ -907,7 +907,7 @@ onMounted(async () => {
     return
   }
   try {
-    const types = (await listTicketTypesApi()) as TicketTypeFullRow[]
+    const types = (await listTicketTypesApi({ includeInactive: true })) as TicketTypeFullRow[]
     const current = types.find((t) => t.code === typeCode.value)
     if (!current || !Number.isSafeInteger(current.version) || current.version < 1) {
       wsState.notFound = true
