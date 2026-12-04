@@ -47,3 +47,17 @@ describe('checkRoutePermission', () => {
     expect(result.degraded).toBe(true)
   })
 })
+
+describe('类型配置工作区路由豁免（对齐 /tickets/:id 参数路由先例）', () => {
+  it('/tickets/types/:code/edit 豁免 route: 码校验（入口按钮挂 ticket:type:manage，真实边界在后端 L2/L3）', () => {
+    expect(isExemptRoute({ path: '/tickets/types/sample/edit' })).toBe(true)
+    expect(checkRoutePermission({ path: '/tickets/types/sample/edit' }, ['route:/tickets/types']).reason).toBe('exempt')
+  })
+  it('相邻写页不豁免：/tickets/types 仍须持 route:/tickets/types（审计修复口径不变）', () => {
+    expect(isExemptRoute({ path: '/tickets/types' })).toBe(false)
+    expect(isExemptRoute({ path: '/tickets/types/sample' })).toBe(false)
+    expect(isExemptRoute({ path: '/tickets/types/sample/edit/extra' })).toBe(false)
+    expect(checkRoutePermission({ path: '/tickets/types' }, ['route:/tickets/types']).reason).toBe('has-code')
+    expect(checkRoutePermission({ path: '/tickets/types' }, ['route:/system/user']).reason).toBe('no-code')
+  })
+})

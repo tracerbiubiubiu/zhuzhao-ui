@@ -45,6 +45,13 @@ const constantRoutes: RouteRecordRaw[] = [
     props: (route) => ({ ticketId: String(route.params.id ?? '') }),
     meta: { title: '工单详情', hidden: true },
   },
+  // 类型配置工作区（FE-PRE-10 独立编辑页）：常量参数路由；豁免对齐 /tickets/:id 先例
+  // （入口按钮挂 ticket:type:manage，真实边界在后端 L2/L3），不进 keep-alive 缓存
+  {
+    path: '/tickets/types/:code/edit', name: 'TicketTypeEdit', component: () => import('@/views/ticket/type/edit/index.vue'),
+    props: (route) => ({ code: String(route.params.code ?? '') }),
+    meta: { title: '类型配置工作区', hidden: true, noTagsView: true },
+  },
   // Redirect 中转（挂在 Layout 下供 TagsView 刷新——见 router/index.ts）
   { path: '/redirect/:path(.*)', name: 'Redirect', component: () => import('@/views/Redirect/Redirect.vue'), meta: { hidden: true, noTagsView: true } }, // noTagsView 防刷新幽灵标签（种子原版有——裁剪时丢失）
   // 404 兜底（catch-all——本条曾在 routePermission.isExemptRoute/本注释中"预告"却从未注册：

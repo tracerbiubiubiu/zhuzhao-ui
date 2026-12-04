@@ -82,6 +82,7 @@ const EMPTY_SCAN_EXEMPT = new Set([
   'src/views/system/menu/index.vue',
   // 对话框/抽屉内表（定宽附属视图，宿主页空态已覆盖）
   'src/views/ticket/type/index.vue', // 字段配置器 860px 定宽表（tableFitScan 豁免同源）
+  'src/views/ticket/type/edit/index.vue', // 工作区字段专家表/超时催办表——定宽配置表（同对话框口径）
 ])
 
 /** ② placeholder 扫描豁免（文件级）：动态表达式/规范允许的样例式 */
