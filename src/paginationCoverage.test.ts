@@ -42,6 +42,7 @@ const EXEMPT = new Set([
   // 客户端小量全量（豁免口径已在页头注释登记）
   'views/system/dict/index.vue', // 字典类型/项——设计小量级（page_size=100 假设已页头注释；触发：字典类型 >50 移出）
   // 对话框/抽屉内表（定宽附属视图）
+  'views/ticket/type/ConfigPromotionDialog.vue', // 配置导入/导出对话框内表——设计上限 32 实体（TICKET_PROMOTION_MAX_ENTITIES）
   'views/ticket/type/edit/index.vue', // 工作区字段专家表/超时催办表——定宽配置表（同对话框口径）
   'views/ticket/detail/index.vue',
   'views/ticket/create/index.vue',
