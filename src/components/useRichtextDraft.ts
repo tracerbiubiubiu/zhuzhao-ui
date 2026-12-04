@@ -92,11 +92,17 @@ export function useRichtextDraft(model: () => string, key: () => string | undefi
     draftRestored.value = false
   }
 
+  /** 立即落盘当前内容（取消 2s 防抖窗口——离开判定前由调用方触发，避免窗口内离开丢内容） */
+  function flushDraft() {
+    cancel()
+    save()
+  }
+
   function discardDraft() {
     clearDraft()
     assign(initialValue, true)
   }
 
   onScopeDispose(() => { cancel(); save() })
-  return { content, draftRestored, draftTimestamp, clearDraft, discardDraft }
+  return { content, draftRestored, draftTimestamp, clearDraft, discardDraft, flushDraft }
 }
