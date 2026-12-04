@@ -146,6 +146,9 @@ export function createConfigPromotion(deps: PromotionDependencies) {
       state.planError = '存在待核实导入操作，禁止覆盖当前配置包'
       return false
     }
+    if (state.receipt && !state.uncertain) {
+      state.operationId = ''
+    }
     state.bundleText = text
     state.parsedBundle = null
     state.plan = null
@@ -190,6 +193,9 @@ export function createConfigPromotion(deps: PromotionDependencies) {
     }
     if (rawText !== undefined) {
       state.bundleText = rawText
+    }
+    if (state.receipt && !state.uncertain) {
+      state.operationId = ''
     }
     const token = view
     state.planError = ''
