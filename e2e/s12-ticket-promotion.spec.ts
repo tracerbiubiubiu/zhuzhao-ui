@@ -86,6 +86,24 @@ test.describe('S12 工单配置导入/导出', () => {
       await route.fulfill({ response, json })
     })
 
+    await page.route('**/api/v1/ticket-types/config-promotion/plan', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          code: 0,
+          message: 'ok',
+          data: {
+            target: 'prod',
+            bundle_sha256: 'bsha-demo',
+            plan_sha256: 'psha-demo',
+            changes: [{ kind: 'type', code: 'promo_demo', action: 'create', baseline_sha256: '', differences: [] }],
+            references: [],
+          },
+        }),
+      })
+    })
+
     await page.route('**/api/v1/ticket-types/config-promotion/review*', async (route) => {
       await route.fulfill({
         status: 200,
@@ -105,9 +123,30 @@ test.describe('S12 工单配置导入/导出', () => {
     await page.goto('/#/tickets/types')
     await page.reload()
     await page.getByTestId('tt-open-promotion').click()
+    await page.getByTestId('promo-tabs').getByRole('tab', { name: /2\. 导入预览/ }).click()
+    await page.getByTestId('promo-bundle-input').fill(JSON.stringify({
+      format: 1,
+      types: [{
+        code: 'promo_demo',
+        name: '只读核对演示',
+        description: 'demo',
+        states: ['open', 'closed'],
+        transitions: { open: ['closed'], closed: [] },
+        transition_meta: {},
+        default_sla_hours: 24,
+        fields: [],
+      }],
+      templates: [],
+    }))
+    await page.getByTestId('promo-plan-btn').click()
+    await expect(page.getByTestId('promo-plan-summary')).toBeVisible()
+
     await page.getByTestId('promo-tabs').getByRole('tab', { name: /4\. 回读与上线引导/ }).click()
-    // 通过内置受保护类型之外的导出或直接核对按钮触发后验证只读态
+    await page.getByTestId('promo-review-btn').click()
+    const reviewRow = page.getByTestId('promo-review-types').locator('tr', { hasText: 'promo_demo' })
+    await expect(reviewRow).toBeVisible()
     await expect(page.getByTestId('promo-locate-edit-promo_demo')).toHaveCount(0)
+    await expect(reviewRow).toContainText('仅核对（无管理权限）')
   })
 
   test('4. 完整四步闭环 + uncertain 锁定与原操作号重试恢复', async ({ page }) => {

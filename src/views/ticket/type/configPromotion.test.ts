@@ -182,4 +182,30 @@ describe('configPromotion 状态机', () => {
     cfg.canManage = true
     expect(promo.canLocateTypeToEdit()).toBe(true)
   })
+
+  it('导入成功后同弹窗更换新包并重跑 runPlan 会自动轮换 operationId，且不破坏 uncertain 锁号', async () => {
+    const { promo, applyPromotion } = makeHarness()
+    promo.open('plan')
+    await promo.runPlan(JSON.stringify(sampleBundle()))
+    expect(promo.state.operationId).toBe('op-1')
+
+    await promo.runApply()
+    expect(promo.state.receipt?.operation_id).toBe('op-1')
+    expect(promo.state.uncertain).toBe(false)
+
+    // 同弹窗不关闭，直接更换新包并重跑 runPlan → 清空旧 operationId 并生成新号 op-2
+    expect(promo.setBundleText(JSON.stringify(sampleBundle()))).toBe(true)
+    expect(promo.state.operationId).toBe('')
+    await promo.runPlan()
+    expect(promo.state.operationId).toBe('op-2')
+
+    // 若未导入成功而直接重跑 runPlan，保留当前 operationId；进入 uncertain 后更不可轮换
+    await promo.runPlan(JSON.stringify(sampleBundle()))
+    expect(promo.state.operationId).toBe('op-2')
+    applyPromotion.mockRejectedValueOnce(new Error('timeout'))
+    await promo.runApply()
+    expect(promo.state.uncertain).toBe(true)
+    expect(promo.setBundleText('{}')).toBe(false)
+    expect(promo.state.operationId).toBe('op-2')
+  })
 })
