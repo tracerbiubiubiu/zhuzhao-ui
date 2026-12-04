@@ -7,6 +7,7 @@ const requestMock = vi.hoisted(() => ({
 
 vi.mock('@vea/request', () => ({ default: requestMock }))
 
+import { listTicketTypesApi } from './index'
 import {
   applyTicketPromotionApi,
   buildPromotionQueryUrl,
@@ -150,5 +151,15 @@ describe('configPromotion API', () => {
         headers: { 'Idempotency-Key': 'op-123' },
       },
     )
+  })
+
+  it('listTicketTypesApi 默认无参不传 include_inactive，传 { includeInactive: true } 时带 ?include_inactive=true', async () => {
+    requestMock.get.mockResolvedValueOnce({ types: [{ id: '1', code: 'incident', name: '事件' }] })
+    await listTicketTypesApi()
+    expect(requestMock.get).toHaveBeenLastCalledWith('/api/v1/ticket-types')
+
+    requestMock.get.mockResolvedValueOnce({ types: [{ id: '2', code: 'imported_off', name: '导入停用' }] })
+    await listTicketTypesApi({ includeInactive: true })
+    expect(requestMock.get).toHaveBeenLastCalledWith('/api/v1/ticket-types?include_inactive=true')
   })
 })

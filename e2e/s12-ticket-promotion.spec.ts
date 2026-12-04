@@ -235,5 +235,70 @@ test.describe('S12 工单配置导入/导出', () => {
     await expect(page.getByTestId('promo-receipt')).toBeVisible()
     expect(seenKeys[0]).toBeTruthy()
     expect(seenKeys[1]).toBe(seenKeys[0])
+
+    // Step 4：回读核对（停用态）→ 点击「定位到该类型编辑上线」→ 显式启用保存生效
+    await page.route('**/api/v1/ticket-types/config-promotion/review*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          code: 0,
+          message: 'ok',
+          data: {
+            bundle: demoBundle,
+            types: [{ code: 'promo_e2e_demo', active: false, definition: { type_code: 'promo_e2e_demo', definition_version: '1', definition_hash: 'h1' } }],
+            references: [],
+          },
+        }),
+      })
+    })
+    let demoActive = false
+    await page.route('**/api/v1/ticket-types?include_inactive=true', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          code: 0,
+          message: 'ok',
+          data: {
+            types: [{
+              id: '9001',
+              code: 'promo_e2e_demo',
+              name: '晋级演示类型',
+              description: 'e2e',
+              states: ['open', 'closed'],
+              transitions: { open: ['closed'], closed: [] },
+              transition_meta: {},
+              is_active: demoActive,
+              version: demoActive ? 2 : 1,
+            }],
+          },
+        }),
+      })
+    })
+    await page.route('**/api/v1/ticket-types/update', async (route) => {
+      demoActive = true
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 0, message: 'ok', data: { version: 2 } }),
+      })
+    })
+
+    await page.getByTestId('promo-goto-review').click()
+    await page.getByTestId('promo-review-btn').click()
+    await expect(page.getByTestId('promo-review-types')).toContainText('停用')
+    await page.getByTestId('promo-locate-edit-promo_e2e_demo').click()
+
+    const editDialog = page.locator('.el-dialog').filter({ hasText: '编辑类型' })
+    await expect(editDialog).toBeVisible()
+    // 确认未自动启用，由管理员显式切换启用开关后保存
+    const activeSwitch = editDialog.locator('.el-switch')
+    await expect(activeSwitch).not.toHaveClass(/is-checked/)
+    await activeSwitch.click()
+    await expect(activeSwitch).toHaveClass(/is-checked/)
+    await editDialog.getByRole('button', { name: '保存草稿', exact: true }).click()
+    await expect(editDialog).not.toBeVisible()
+    await expect(page.locator('tr', { hasText: 'promo_e2e_demo' })).toContainText('启用')
   })
 })
