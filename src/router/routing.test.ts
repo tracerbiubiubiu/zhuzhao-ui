@@ -205,3 +205,16 @@ describe('路由装配（内存 history）', () => {
     }
   })
 })
+
+// 独立编辑工作区（FE-PRE-10——复杂配置独立编辑页）：常量参数路由 /tickets/types/:code/edit，
+// 不得挤压动态菜单页 /tickets/types 与参数路由 /tickets/:id 的既有解析。
+describe('类型配置工作区路由', () => {
+  it('resolve(/tickets/types/:code/edit) 命中 TicketTypeEdit，不遮蔽既有常量路由', () => {
+    const router = buildRouter([homeMenu, systemMenu])
+    expect(router.resolve('/tickets/types/sample/edit').name).toBe('TicketTypeEdit')
+    expect(router.resolve('/tickets/123').name).toBe('TicketDetail')
+    expect(router.resolve('/tickets/new').name).toBe('TicketCreate')
+    expect(router.resolve('/tickets/types/other').name).toBe('NotFound')
+    // 动态菜单页 /tickets/types 压过常量参数路由的既有断言见「动态菜单页 /tickets/types 压过静态参数路由」用例
+  })
+})

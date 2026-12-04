@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest'
 import { ref } from 'vue'
 import { deferred, preparePage, setupPage } from '@/test/sfcHarness'
 import source from './index.vue?raw'
+import { PRIORITY_LABELS } from '../priority'
 import * as bulkTags from './bulkTags'
 
 preparePage(source)
@@ -152,6 +153,7 @@ it('换号后停发未发项，迟到成功不写入旧票且不进入重试', a
 
 it('真实列表只在应用新查询时清选择，翻页保留显式所选', async () => {
   const { page } = setupPage(source, {
+    '../priority': { PRIORITY_LABELS },
     '@/api/ticket': { listTicketsApi: vi.fn(), STATUS_LABEL: {} },
     '@/common/auth': { usePermission: () => ({ hasRoute: () => true, hasPerm: () => true }) },
     '@/store/modules/user': { useUserStore: () => ({ profile: { id: '1' }, permissions: [] }) },
@@ -160,7 +162,7 @@ it('真实列表只在应用新查询时清选择，翻页保留显式所选', a
     'element-plus': { ElMessage: { error: vi.fn() } },
     '@tanstack/vue-query': { useQuery: () => ({}) },
     '@/components/FilterBar/index.vue': {}, '@/components/ProTable/index.vue': {}, '@/components/UserNameText/index.vue': {},
-    './bulkTags': bulkTags,
+    '@vueuse/core': { useMediaQuery: () => ref(false) }, './bulkTags': bulkTags,
   })
   page.bulk.select('100', true)
   await page.fetcher({ page: 2, page_size: 20 })
@@ -174,6 +176,7 @@ it('真实列表只在应用新查询时清选择，翻页保留显式所选', a
 it('会话换代后激活列表即清批量选择（产品接线）', () => {
   let generation = 1
   const { page, lifecycle } = setupPage(source, {
+    '../priority': { PRIORITY_LABELS },
     '@/api/ticket': { listTicketsApi: vi.fn(), STATUS_LABEL: {} },
     '@/common/auth': { usePermission: () => ({ hasRoute: () => true, hasPerm: () => true }) },
     '@/store/modules/user': { useUserStore: () => ({ profile: { id: '1' }, permissions: [] }) },
@@ -182,7 +185,7 @@ it('会话换代后激活列表即清批量选择（产品接线）', () => {
     'element-plus': { ElMessage: { error: vi.fn() } },
     '@tanstack/vue-query': { useQuery: () => ({}) },
     '@/components/FilterBar/index.vue': {}, '@/components/ProTable/index.vue': {}, '@/components/UserNameText/index.vue': {},
-    './bulkTags': bulkTags,
+    '@vueuse/core': { useMediaQuery: () => ref(false) }, './bulkTags': bulkTags,
   })
   page.bulk.select('100', true)
   expect(page.bulk.selected.value.size).toBe(1)
@@ -198,6 +201,7 @@ it('会话拆除订阅同步清批次：迟到响应不回填，旧选项不能�
   const waiting = deferred()
   const addTags = vi.fn().mockReturnValueOnce(waiting.promise).mockResolvedValue([])
   const { page, lifecycle } = setupPage(source, {
+    '../priority': { PRIORITY_LABELS },
     '@/api/ticket': { listTicketsApi: vi.fn(), STATUS_LABEL: {}, addTicketTagsApi: addTags },
     '@/common/auth': { usePermission: () => ({ hasRoute: () => true, hasPerm: () => true }) },
     '@/store/modules/user': { useUserStore: () => ({ profile: { id: '1' }, permissions: [] }) },
@@ -209,7 +213,7 @@ it('会话拆除订阅同步清批次：迟到响应不回填，旧选项不能�
     'element-plus': { ElMessage: { error: vi.fn() } },
     '@tanstack/vue-query': { useQuery: () => ({}) },
     '@/components/FilterBar/index.vue': {}, '@/components/ProTable/index.vue': {}, '@/components/UserNameText/index.vue': {},
-    './bulkTags': bulkTags,
+    '@vueuse/core': { useMediaQuery: () => ref(false) }, './bulkTags': bulkTags,
   })
   page.bulk.select('100', true)
   page.bulkLabel.value = '合成标签'
@@ -232,6 +236,7 @@ it('会话拆除订阅同步清批次：迟到响应不回填，旧选项不能�
 it('权限失效同步清批量选择（产品接线）', () => {
   const allowTag = ref(true)
   const { page } = setupPage(source, {
+    '../priority': { PRIORITY_LABELS },
     '@/api/ticket': { listTicketsApi: vi.fn(), STATUS_LABEL: {} },
     '@/common/auth': { usePermission: () => ({ hasRoute: () => allowTag.value, hasPerm: () => true }) },
     '@/store/modules/user': { useUserStore: () => ({ profile: { id: '1' }, permissions: [] }) },
@@ -240,7 +245,7 @@ it('权限失效同步清批量选择（产品接线）', () => {
     'element-plus': { ElMessage: { error: vi.fn() } },
     '@tanstack/vue-query': { useQuery: () => ({}) },
     '@/components/FilterBar/index.vue': {}, '@/components/ProTable/index.vue': {}, '@/components/UserNameText/index.vue': {},
-    './bulkTags': bulkTags,
+    '@vueuse/core': { useMediaQuery: () => ref(false) }, './bulkTags': bulkTags,
   })
   page.bulk.select('100', true)
   expect(page.bulk.selected.value.size).toBe(1)

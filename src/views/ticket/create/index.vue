@@ -16,11 +16,12 @@ import { apiErrorMessage, apiReadError } from '@/utils/apiError'
 import { computed, onActivated, onDeactivated, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   ElButton, ElCard, ElDatePicker, ElForm, ElFormItem, ElInput, ElInputNumber,
-  ElMessage, ElOption, ElRadio, ElRadioGroup, ElRate, ElSelect, ElTag,
-  ElAlert,
+  ElMessage, ElMessageBox, ElOption, ElRadio, ElRadioGroup, ElRate, ElResult,
+  ElSelect, ElAlert,
 } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
-import { useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import { useMediaQuery } from '@vueuse/core'
 import { useQuery } from '@tanstack/vue-query'
 import { listTicketTypesApi } from '@/api/ticket'
 import {
@@ -42,12 +43,18 @@ defineOptions({ name: 'TicketCreate' })
 const router = useRouter()
 const formRef = ref<FormInstance>()
 const richtextRefs = ref<InstanceType<typeof RichtextField>[]>([])
+const descriptionInput = ref<{ focus: () => void }>()
 const userStore = useUserStore()
 const loading = ref(false)
 const errorMsg = ref('')
 const createdTicketId = ref('')
 let active = true
 let disposed = false
+
+/** 条款6：无 ticket:create 直达发起页不渲染任何可提交创建动作（服务端仍独立拒绝越权） */
+const canCreate = computed(() => userStore.hasPermission('ticket:create'))
+/** 390 窗口原生 125%/200%（≈312/195 CSS px）：标签上置+动作行换行，控件不被横向裁切 */
+const ultraNarrowViewport = useMediaQuery('(max-width: 319.98px)')
 
 const form = reactive({
   type_code: '',
@@ -91,8 +98,11 @@ async function loadPublishedDefinition(code: string) {
     fieldsPreviewOpen.value = false
     form.custom = {}
     fileErrors.value = {}
+    failedUploads.value = {}
+    fileNameByKey.value = {}
   }
   fileUploading.value = {}
+  fileRetrying.value = {}
   if (!code) return
   try {
     const next = await getPublishedTicketDefinitionApi(code)
@@ -119,6 +129,8 @@ function confirmNewDefinition() {
   richtextRefs.value.forEach(editor => editor.clearDraft())
   form.custom = {}
   fileErrors.value = {}
+  failedUploads.value = {}
+  fileNameByKey.value = {}
   definition.value = nextDefinition.value
   nextDefinition.value = undefined
   formRef.value?.clearValidate()
@@ -132,7 +144,12 @@ onActivated(() => {
   }
 })
 onDeactivated(() => { active = false })
-onUnmounted(() => { active = false; disposed = true; fieldsSeq++ })
+onUnmounted(() => {
+  active = false
+  disposed = true
+  fieldsSeq++
+  if (typeof window !== 'undefined') window.removeEventListener('beforeunload', handleBeforeUnload)
+})
 
 function draftKeyFor(fieldKey: string) {
   const ref = definition.value?.definition_ref
@@ -172,8 +189,16 @@ const visibleFields = computed(() => fields.value.filter((f) => isVisibleField(f
 
 // ── B1-6 批3 file：上传字段（presign→PUT→confirm 三步直传→object_key 入 custom_data） ──
 const fileUploading = ref<Record<string, boolean>>({})
-const fileErrors = ref<Record<string, string>>({})
-const hasPendingUpload = computed(() => Object.values(fileUploading.value).some(Boolean))
+const fileRetrying = ref<Record<string, boolean>>({})
+const fileErrors = ref<Record<string, string>>({}) // 选择级错误（MIME 白名单），非上传失败
+/** 上传失败项按原文件名原位保留（条款4：A 成功后 B 失败无须重选，在当前表单重试） */
+interface FailedUpload { id: number; file: File; name: string; error: string }
+const failedUploads = ref<Record<string, FailedUpload[]>>({})
+/** object_key → 原文件名（仅当前表单内存，不持久化；刷新后回退显示对象名） */
+const fileNameByKey = ref<Record<string, string>>({})
+let failedUploadSeq = 0
+const hasPendingUpload = computed(() => Object.values(fileUploading.value).some(Boolean)
+  || Object.values(fileRetrying.value).some(Boolean))
 
 function fileKeys(f: PublishedTicketField): string[] {
   return ((form.custom as Record<string, unknown>)[f.field_key] as string[] | undefined) ?? []
@@ -183,10 +208,54 @@ function setFileKeys(f: PublishedTicketField, keys: string[]) {
   ;(form.custom as Record<string, unknown>)[f.field_key] = keys.length ? keys : undefined
 }
 
+/** 成功附件的可读名（原文件名；同名并存时补对象尾号，移除目标可辨认） */
+function doneFileChips(f: PublishedTicketField): Array<{ key: string; label: string }> {
+  const keys = fileKeys(f)
+  const names = keys.map((k) => fileNameByKey.value[k] ?? shortName(k))
+  const counts = new Map<string, number>()
+  for (const n of names) counts.set(n, (counts.get(n) ?? 0) + 1)
+  return keys.map((k, i) => ({
+    key: k,
+    label: (counts.get(names[i]!) ?? 0) > 1 ? `${names[i]}（对象尾号 ${k.slice(-6)}）` : names[i]!,
+  }))
+}
+
 function mimeAllowed(f: PublishedTicketField, file: File): boolean {
   const raw = f.field_options
   if (!Array.isArray(raw) || raw.length === 0) return true
   return raw.some((m) => typeof m === 'string' && file.type === m)
+}
+
+/** 三步直传共用通道：新选文件与失败项原位重试同一入口（fieldsSeq 界定类型切换竞态） */
+async function uploadAttachment(f: PublishedTicketField, file: File, failed?: FailedUpload) {
+  const seq = fieldsSeq
+  if (failed) fileRetrying.value[f.field_key] = true
+  else fileUploading.value[f.field_key] = true
+  try {
+    const result = await uploadAndConfirm(file, 'attachment_create')
+    if (seq !== fieldsSeq) return
+    fileNameByKey.value[result.object_key] = file.name
+    setFileKeys(f, [...fileKeys(f), result.object_key])
+    if (failed) dropFailedUpload(f, failed)
+    fileErrors.value[f.field_key] = ''
+  } catch (e) {
+    if (seq !== fieldsSeq) return
+    const message = apiErrorMessage(e, '上传失败，请稍后重试')
+    if (failed) {
+      failed.error = message
+    } else {
+      failedUploadSeq += 1
+      failedUploads.value[f.field_key] = [
+        ...(failedUploads.value[f.field_key] ?? []),
+        { id: failedUploadSeq, file, name: file.name, error: message },
+      ]
+    }
+  } finally {
+    if (seq === fieldsSeq) {
+      if (failed) fileRetrying.value[f.field_key] = false
+      else fileUploading.value[f.field_key] = false
+    }
+  }
 }
 
 async function handleFileUpload(f: PublishedTicketField, event: Event) {
@@ -194,21 +263,21 @@ async function handleFileUpload(f: PublishedTicketField, event: Event) {
   const file = input.files?.[0]
   input.value = ''
   if (!file || !fieldsReady.value || loading.value || fileUploading.value[f.field_key]) return
-  const seq = fieldsSeq
-  fileErrors.value[f.field_key] = ''
   if (!mimeAllowed(f, file)) {
     fileErrors.value[f.field_key] = `文件类型 ${file.type} 不在白名单内`
     return
   }
-  fileUploading.value[f.field_key] = true
-  try {
-    const result = await uploadAndConfirm(file, 'attachment_create')
-    if (seq === fieldsSeq) setFileKeys(f, [...fileKeys(f), result.object_key])
-  } catch (e) {
-    if (seq === fieldsSeq) fileErrors.value[f.field_key] = e instanceof Error ? e.message : '上传失败'
-  } finally {
-    if (seq === fieldsSeq) fileUploading.value[f.field_key] = false
-  }
+  fileErrors.value[f.field_key] = ''
+  await uploadAttachment(f, file)
+}
+
+async function retryFailedUpload(f: PublishedTicketField, item: FailedUpload) {
+  if (!fieldsReady.value || loading.value || fileRetrying.value[f.field_key]) return
+  await uploadAttachment(f, item.file, item)
+}
+
+function dropFailedUpload(f: PublishedTicketField, item: FailedUpload) {
+  failedUploads.value[f.field_key] = (failedUploads.value[f.field_key] ?? []).filter((i) => i !== item)
 }
 
 function removeFileKey(f: PublishedTicketField, key: string) {
@@ -219,6 +288,11 @@ function removeFileKey(f: PublishedTicketField, key: string) {
 function shortName(key: string): string {
   const parts = key.split('/')
   return parts[parts.length - 1] ?? key
+}
+
+/** 富文本编辑体内 Escape：跳到描述字段，保住键盘遍历路径（Tab 在编辑体内是缩进语义） */
+function exitRichtextToDescription() {
+  descriptionInput.value?.focus()
 }
 
 /** 字段动态校验规则（required + regex 预检——03 S8） */
@@ -339,8 +413,133 @@ async function loadOrgs() {
 }
 void loadOrgs()
 
+// ─── 未保存离开确认（条款2：长表单离开提醒清楚）───
+/** 未保存判定（守卫/卸载警告调用时实时求值——不可按缓存或等待时长判定）。
+ * 覆盖：标题/描述/催办上级、归属组织（初始为空，选择过即未保存）、优先级（默认3）、
+ * 非富文本自定义字段（含已选附件对象键）、待重试失败附件（仅当前页面内存）、
+ * 富文本当前值与对应账号/类型/版本已落盘草稿不一致（含旧草稿上有新改未落盘）。 */
+function hasUnsavedInputs(): boolean {
+  if (form.title.trim() || form.description.trim() || form.escalationSupervisor) return true
+  if (form.org_id) return true
+  if (form.priority !== 3) return true
+  if (Object.values(failedUploads.value).flat().length > 0) return true
+  const richtextKeys = new Set(fields.value.filter((f) => f.field_type === 'richtext').map((f) => f.field_key))
+  for (const [key, v] of Object.entries(form.custom)) {
+    if (richtextKeys.has(key)) continue
+    const has = Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && String(v) !== ''
+    if (has) return true
+  }
+  for (const f of fields.value) {
+    if (f.field_type !== 'richtext') continue
+    const value = String((form.custom as Record<string, unknown>)[f.field_key] ?? '')
+    if (!value.trim()) continue
+    const key = draftKeyFor(f.field_key)
+    if (!key) return true
+    let saved = ''
+    try {
+      const raw = localStorage.getItem(key)
+      if (raw) {
+        const draft = JSON.parse(raw) as { content?: unknown }
+        if (typeof draft.content === 'string') saved = draft.content
+      }
+    } catch {
+      return true // 存储异常按未保存处理（草稿可能没有真实落盘）
+    }
+    if (saved !== value) return true
+  }
+  return false
+}
+
+/** 判定前把富文本未落盘内容即时写入对应草稿——收口 2s 防抖窗口，已保存情形沿用恢复语义 */
+function flushRichtextDrafts() {
+  richtextRefs.value.forEach((editor) => (editor as { flushDraft?: () => void }).flushDraft?.())
+}
+
+/** 确认舍弃后的复原（同成功提交口径：清草稿、清输入，回到发起页不继承已舍弃内容）。
+ * fieldsSeq 前移作废在途上传/重试与定义加载——确认舍弃后不允许迟到写回复活内容。 */
+function discardUnsavedInputs() {
+  richtextRefs.value.forEach((editor) => editor.clearDraft())
+  Object.assign(form, { type_code: '', title: '', description: '', priority: 3, org_id: '', custom: {}, escalationSupervisor: '' })
+  fileErrors.value = {}
+  fileUploading.value = {}
+  fileRetrying.value = {}
+  failedUploads.value = {}
+  fileNameByKey.value = {}
+  fieldsSeq++
+  formRef.value?.clearValidate()
+}
+
+/** 未保存时先确认：留下保留全部输入（true=确认舍弃并已清空）；确认后再执行原导航 */
+async function confirmDiscardUnsaved(): Promise<boolean> {
+  try {
+    await ElMessageBox.confirm('当前工单尚未提交，离开后未保存的内容会丢失。', '离开发起页？', {
+      type: 'warning', confirmButtonText: '舍弃并离开', cancelButtonText: '留在本页',
+      // hash 路由的守卫挂起期 URL 先行翻转再回退——hashchange 会默认关掉弹窗，须显式关掉
+      closeOnHashChange: false,
+    })
+  } catch {
+    return false
+  }
+  discardUnsavedInputs()
+  return true
+}
+
+/** 「取消」按钮：导航后置到确认之后——hash 路由 popstate 取消的框架恢复不可靠（见守卫注） */
+async function handleCancel() {
+  flushRichtextDrafts()
+  if (!hasUnsavedInputs()) {
+    void router.back()
+    return
+  }
+  if (await confirmDiscardUnsaved()) void router.back()
+}
+
+// 应用内离开（菜单/标签/浏览器返回等非取消入口）走守卫确认；回登录页属换号，按现有合同直接放行。
+// 「留在本页」自愈仅在路由仍属发起页时回推地址：用户已真正改道（含二次离开选舍弃）不回拽。
+let confirmPending = false
+onBeforeRouteLeave(async (to) => {
+  if (to.path === '/login') return true
+  flushRichtextDrafts()
+  if (!hasUnsavedInputs()) return true
+  confirmPending = true
+  let proceed: boolean
+  try {
+    proceed = await confirmDiscardUnsaved()
+  } finally {
+    confirmPending = false
+  }
+  if (!proceed) {
+    // vue-router 5.5 hash 模式下 popstate 取消的框架恢复会落到再前一格（复验实证落在
+    // #/login），此时 router.replace 同地址是重复导航、被静默吞掉（实测）——改用
+    // history.replaceState 直改地址。视图是否仍在发起页以 DOM 为准：用户已真正改道
+    // （视图让位）绝不回拽；弹窗期（可能正在二次离开）暂停自愈。
+    const heal = (tries: number) => {
+      if (disposed || confirmPending || typeof window === 'undefined') {
+        if (tries > 0) setTimeout(() => heal(tries - 1), 80)
+        return
+      }
+      if (!window.document.querySelector('.create-form')) return
+      if (window.location.hash.startsWith('#/tickets/new')) return
+      window.history.replaceState(window.history.state, '', '#/tickets/new')
+      if (tries > 0) setTimeout(() => heal(tries - 1), 80)
+    }
+    setTimeout(() => heal(3), 30)
+    return false
+  }
+  return true
+})
+
+/** 刷新/关闭标签的浏览器级提醒（应用内导航已由路由守卫覆盖） */
+/** 刷新/关闭标签的浏览器级提醒（触发时按未保存判定实时求值，干净页不误拦） */
+function handleBeforeUnload(event: BeforeUnloadEvent) {
+  if (!hasUnsavedInputs()) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+if (typeof window !== 'undefined') window.addEventListener('beforeunload', handleBeforeUnload)
+
 async function handleSubmit() {
-  if (!active || loading.value || hasPendingUpload.value || (form.type_code && !fieldsReady.value)) return
+  if (!active || !canCreate.value || loading.value || hasPendingUpload.value || (form.type_code && !fieldsReady.value)) return
   const seq = fieldsSeq
   const generation = getSessionGeneration()
   const isCurrent = () => !disposed && seq === fieldsSeq && generation === getSessionGeneration()
@@ -387,14 +586,27 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="fill-page p-4 max-w-[760px] mx-auto">
+  <div class="fill-page p-4 max-w-[760px] mx-auto" :class="{ 'ultra-narrow': ultraNarrowViewport }">
     <div class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-    <el-card shadow="never">
+    <el-card shadow="never" class="create-card">
+      <!-- 条款6：无 ticket:create 直达——不渲染表单与提交动作，仅给说明与返回 -->
+      <el-result
+        v-if="!canCreate" icon="warning" title="无发起权限"
+        sub-title="当前账号没有工单发起权限（ticket:create）。如需发起工单，请联系管理员授权。"
+      >
+        <template #extra>
+          <el-button @click="router.back()">返回</el-button>
+        </template>
+      </el-result>
+      <template v-else>
       <el-alert v-if="errorMsg" :title="errorMsg" type="error" show-icon class="mb-4" :closable="false" />
       <el-alert v-if="createdTicketId" title="工单已提交" type="success" show-icon class="mb-4" @close="createdTicketId = ''">
         <el-button link type="primary" @click="router.push(`/tickets/${createdTicketId}`)">查看已提交工单</el-button>
       </el-alert>
-      <el-form ref="formRef" :model="form" :rules="rules" label-width="100px" :disabled="loading" :inert="loading">
+      <el-form
+        ref="formRef" class="create-form" :model="form" :rules="rules" label-width="100px"
+        :label-position="ultraNarrowViewport ? 'top' : 'right'" :disabled="loading" :inert="loading"
+      >
         <el-form-item label="工单类型" prop="type_code">
           <el-select v-model="form.type_code" :loading="typesQuery.isFetching.value" placeholder="选择类型" class="!w-full">
             <el-option
@@ -542,27 +754,48 @@ async function handleSubmit() {
               >
                 选择文件
               </el-button>
-              <div v-if="fileKeys(f).length" class="mt-1 flex flex-wrap gap-1">
-                <el-tag
-                  v-for="k in fileKeys(f)"
-                  :key="k"
-                  size="small"
-                  :closable="fieldsReady && !loading"
-                  @close="removeFileKey(f, k)"
-                >{{ shortName(k) }}</el-tag>
-              </div>
+              <!-- 附件行按原文件名辨认；失败项原位重试无须重选；移除目标可读名+辅助名区分（条款4） -->
+              <ul v-if="fileKeys(f).length || (failedUploads[f.field_key] ?? []).length" class="attach-list">
+                <li v-for="chip in doneFileChips(f)" :key="chip.key" class="attach-item">
+                  <span class="attach-name">{{ chip.label }}</span>
+                  <button
+                    type="button" class="attach-action attach-remove" :disabled="!fieldsReady || loading"
+                    :aria-label="`移除附件 ${chip.label}`" title="移除附件" @click="removeFileKey(f, chip.key)"
+                  >移除</button>
+                </li>
+                <li v-for="item in failedUploads[f.field_key] ?? []" :key="item.id" class="attach-item attach-item-failed">
+                  <span class="attach-name">{{ item.name }}</span>
+                  <span class="attach-error" role="status">{{ item.error }}</span>
+                  <button
+                    type="button" class="attach-action attach-retry"
+                    :disabled="!fieldsReady || loading || fileRetrying[f.field_key]"
+                    :aria-label="`重试上传 ${item.name}`" @click="retryFailedUpload(f, item)"
+                  >重试</button>
+                  <button
+                    type="button" class="attach-action attach-remove" :disabled="fileRetrying[f.field_key]"
+                    :aria-label="`移除上传失败的附件 ${item.name}`" title="移除失败项" @click="dropFailedUpload(f, item)"
+                  >移除</button>
+                </li>
+              </ul>
               <div v-if="fileErrors[f.field_key]" class="text-xs text-red-500 mt-1">{{ fileErrors[f.field_key] }}</div>
             </div>
-            <!-- richtext=md-editor-v3 富文本编辑器（工具栏+图片粘贴直传+本地草稿） -->
-            <RichtextField
+            <!-- richtext=md-editor-v3 富文本编辑器（工具栏+图片粘贴直传+本地草稿）；
+                 编辑体内 Tab 被 CodeMirror 消费（缩进语义），键盘用户无法离开——
+                 Escape 约定为跳到下一字段（描述），事件从编辑体冒泡到本层捕获 -->
+            <div
               v-else-if="f.field_type === 'richtext' && !isFormulaField(f)"
-              :key="`${form.type_code}:${f.field_key}`"
-              ref="richtextRefs"
-              :model-value="(form.custom[f.field_key] as string | undefined) ?? ''"
-              :placeholder="f.required ? '必填' : ''"
-              :draft-key="draftKeyFor(f.field_key)"
-              @update:model-value="(v: string) => { form.custom[f.field_key] = v }"
-            />
+              class="richtext-exit"
+              @keydown.esc="exitRichtextToDescription()"
+            >
+              <RichtextField
+                :key="`${form.type_code}:${f.field_key}`"
+                ref="richtextRefs"
+                :model-value="(form.custom[f.field_key] as string | undefined) ?? ''"
+                :placeholder="f.required ? '必填' : ''"
+                :draft-key="draftKeyFor(f.field_key)"
+                @update:model-value="(v: string) => { form.custom[f.field_key] = v }"
+              />
+            </div>
             <el-input
               v-else-if="f.field_type === 'richtext' && isFormulaField(f)"
               :model-value="String(form.custom[f.field_key] ?? '—')"
@@ -577,19 +810,111 @@ async function handleSubmit() {
         </template>
 
         <el-form-item label="描述">
-          <el-input v-model="form.description" type="textarea" :rows="4" placeholder="补充细节（可选）" />
+          <el-input ref="descriptionInput" v-model="form.description" type="textarea" :rows="4" placeholder="补充细节（可选）" />
         </el-form-item>
         <!-- S10 B10-4：催办上级人工指定（可选——超时催办的上级收件档；可后续分派时改） -->
         <el-form-item label="催办上级">
-          <UserPicker v-model="form.escalationSupervisor" :context="{ purpose: 'create-supervisor', orgId: form.org_id, typeCode: form.type_code }" class="!w-[240px]" />
+          <UserPicker v-model="form.escalationSupervisor" :context="{ purpose: 'create-supervisor', orgId: form.org_id, typeCode: form.type_code }" :class="ultraNarrowViewport ? '!w-full' : '!w-[240px]'" />
           <span class="text-xs text-gray-400 ml-2">可选：工单超时催办时通知的上级（不填则只催处理人）</span>
         </el-form-item>
-        <el-form-item>
-          <el-button type="primary" :loading="loading" :disabled="hasPendingUpload || (!!form.type_code && !fieldsReady)" @click="handleSubmit">提交工单</el-button>
-          <el-button @click="router.back()">取消</el-button>
+        <el-form-item class="create-actions">
+          <div class="create-actions-row">
+            <el-button type="primary" :loading="loading" :disabled="hasPendingUpload || (!!form.type_code && !fieldsReady)" @click="handleSubmit">提交工单</el-button>
+            <!-- 取消在导航前确认：留下保留输入，舍弃清空后按原流程退出（条款2） -->
+            <el-button @click="handleCancel">取消</el-button>
+          </div>
         </el-form-item>
       </el-form>
+      </template>
     </el-card>
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 附件行：列式排布、逐行可换行——195 CSS px（390@200%）不横向裁切；主题走 EP 变量保亮暗一致 */
+.attach-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+.attach-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  padding: 2px 6px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+}
+.attach-item-failed {
+  border-color: var(--el-color-danger-light-5);
+  background: var(--el-color-danger-light-9);
+}
+.attach-name,
+.attach-error {
+  overflow-wrap: anywhere;
+}
+.attach-error {
+  color: var(--el-color-danger);
+}
+.attach-action {
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  color: var(--el-color-primary);
+}
+.attach-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+.attach-remove {
+  color: var(--el-text-color-secondary);
+}
+.attach-remove:hover:not(:disabled) {
+  color: var(--el-color-danger);
+}
+/* 动作行可换行：195 CSS px 下「取消」换行呈现，纵向滚动后取消/提交均完整可见可点 */
+.create-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  width: 100%;
+}
+.create-actions-row :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+/* 超窄视口（195 CSS px）：number/rating 输入默认 150px 定宽会横向越界，改为随内容区伸缩 */
+.ultra-narrow :deep(.el-input-number) {
+  width: 100%;
+}
+/* 超窄视口：占位文本不再以不换行最小宽撑出表单（UserPicker inline-block 的 nowrap 占位
+   实测把表单最小宽撑到 ~250px，动作行取消被裁到仅剩部分可见） */
+.ultra-narrow :deep(.el-select__placeholder) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ultra-narrow :deep(.el-textarea__inner) {
+  min-width: 0;
+}
+/* 超窄视口：页面根自身是 AppView flex 列的子项——mx-auto 的自动交叉轴边距会禁用
+   拉伸，宽度回退 fit-content，以最宽内容（textarea 固有列宽等，实测 ~204px）为下限，
+   横向越界裁切动作行（e2e 实证）。收回自动边距并放开收缩链，回退到可用宽度 */
+.ultra-narrow,
+.ultra-narrow .create-card,
+.ultra-narrow .create-form {
+  margin-left: 0;
+  margin-right: 0;
+  min-width: 0;
+}
+</style>

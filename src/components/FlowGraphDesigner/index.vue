@@ -7,20 +7,26 @@
       <el-button size="small" plain @click="fitView">适应画布</el-button>
       <span class="fg-hint">双击节点改名 · 悬停节点拖出锚点连线 · Delete 删除选中</span>
       <div class="fg-spacer" />
-      <el-popover v-if="issues.length" placement="bottom-end" :width="380" trigger="click">
+      <!-- teleported=false：弹层留在宿主弹框 DOM 内——类型编辑弹框的焦点陷阱会兜住 Tab，
+           传送出 body 则键盘永远到不了问题列表 -->
+      <el-popover ref="issuesPopperRef" v-if="issues.length" placement="bottom-end" :width="380" trigger="click" :teleported="false">
         <template #reference>
           <el-badge :value="issues.length" type="warning" class="fg-badge">
-            <el-button size="small" type="warning" plain data-testid="fg-lint-badge">图检查</el-button>
+            <el-button ref="lintBadgeRef" size="small" type="warning" plain data-testid="fg-lint-badge">图检查</el-button>
           </el-badge>
         </template>
         <div class="fg-issues">
-          <div class="fg-issues-title">以下问题不阻断保存，建议修正（点击定位节点）：</div>
+          <div class="fg-issues-title">以下问题不阻断保存，建议修正（点击或回车定位节点）：</div>
           <div
             v-for="(it, i) in issues"
             :key="i"
             class="fg-issue"
             :class="{ 'fg-issue--clickable': !!it.state }"
+            :role="it.state ? 'button' : undefined"
+            :tabindex="it.state ? 0 : undefined"
             @click="it.state && locate(it.state)"
+            @keydown.enter.prevent="it.state && locate(it.state)"
+            @keydown.space.prevent="it.state && locate(it.state)"
           >
             {{ it.message }}
           </div>
@@ -60,7 +66,7 @@
  *
  * 命令式接口（对齐 FormDesigner 惯例）：调用方打开对话框后 `load(states, transitions)`，
  * 保存时 `serialize()` 取 {ok, states, transitions} 或 errors；保留态合同显示 error 并阻断，其他 lint 告警只在角标展示不阻断
- * （拍板点 2——2026-10-24 所有者确认）。
+ * （拍板点 2——2026-10-24 所有者确认），问题项可点击/回车定位节点（键盘可达）。
  * 节点坐标不入库（A.2 设计决策）：localStorage 按 type_code 存本地视图偏好，缺省 autoLayout。
  *
  * 2026-10-24 B2-1 spike 结论：LogicFlow 2.2.5 维持（vue-flow 1.48 对照——包体约 1/3 且 Vue
@@ -75,6 +81,7 @@ import stateNode from './nodes/stateNode'
 import { autoLayout } from './layout'
 import { lintGraph } from './lint'
 import { fromTicketGraph } from './contract'
+import { panDeltaIntoView, visibleSlice } from './locateView'
 import { fromGraph, nextStateName, positionsOf, toGraph } from './mapper'
 import {
   STATE_EDGE_TYPE, STATE_NODE_TYPE,
@@ -92,6 +99,10 @@ const lf = shallowRef<LogicFlow>()
 const issues = ref<LintIssue[]>([])
 const errors = ref<GraphError[]>([])
 const loaded = ref(false)
+// 图检查弹层与触发按钮引用：键盘激活定位后收起弹层、焦点交还触发按钮（200% 下
+// 浮层不透明会盖住定位节点的标签九点；未激活时弹层 Esc 一次一层行为不变）
+const issuesPopperRef = shallowRef<{ hide?: () => void }>()
+const lintBadgeRef = shallowRef<{ $el?: { focus?: () => void } }>()
 let resizeObserver: ResizeObserver | undefined
 
 // ─── 布局偏好（本地视图，非数据）───
@@ -243,13 +254,40 @@ function fitView() {
   inst.translateCenter()
 }
 
-function locate(state: string) {
+async function locate(state: string) {
   const inst = ensureLf()
   const n = graphData().nodes.find((x) => (typeof x.text === 'string' ? x.text : x.text?.value ?? '').trim() === state)
   if (!n) return
   inst.clearSelectElements()
   inst.selectElementById(n.id)
   inst.focusOn(n.id)
+  await panLocatedIntoView(inst)
+  await dismissIssuesPanel()
+}
+
+/** 键盘/鼠标激活定位后收起问题浮层，焦点交还「图检查」触发按钮：目标节点标签立即可辨
+ * （200% 下浮层不透明盖住标签九点），触发按钮可见且键盘可续用（回车重开列表）。
+ * 未激活时弹层的 Esc 一次一层行为不受影响。 */
+async function dismissIssuesPanel() {
+  issuesPopperRef.value?.hide?.()
+  await nextTick()
+  lintBadgeRef.value?.$el?.focus?.()
+}
+
+/** 原生缩放下弹框宽于视口时，focusOn 的居中落点可能被窗口裁掉：
+ * 选中渲染完成后测量「画布∩视口」切片，节点不完整可见则平移进切片；100% 下节点
+ * 已完整可见，不平移。纯几何见 locateView.ts。 */
+async function panLocatedIntoView(inst: LogicFlow) {
+  const el = containerRef.value
+  if (!el || typeof window === 'undefined' || typeof requestAnimationFrame !== 'function') return
+  await nextTick()
+  await new Promise((done) => requestAnimationFrame(() => done(null)))
+  const slice = visibleSlice(el.getBoundingClientRect(), window.innerWidth, window.innerHeight)
+  const nodeEl = el.querySelector('.lf-node-selected')
+  if (!slice || !nodeEl) return
+  const delta = panDeltaIntoView(slice, (nodeEl as Element).getBoundingClientRect())
+  if (!delta || (delta.dx === 0 && delta.dy === 0)) return
+  inst.translate(delta.dx, delta.dy)
 }
 
 onBeforeUnmount(() => {
@@ -290,4 +328,5 @@ defineExpose<{
 .fg-issue { padding: 4px 6px; border-radius: 4px; line-height: 1.5; }
 .fg-issue--clickable { cursor: pointer; }
 .fg-issue--clickable:hover { background: var(--el-fill-color-light); color: var(--el-color-primary); }
+.fg-issue--clickable:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
 </style>

@@ -48,6 +48,9 @@ export function isExemptRoute(to: { path: string; name?: unknown }): boolean {
   // 审计修复（2026-09-30 P2）：收窄三态精确匹配——原前缀放行使 /tickets/types
   // （admin 写页，000018）绕过 route:{path} 校验
   if (path === '/tickets' || path === '/tickets/new' || /^\/tickets\/\d+$/.test(path)) return true
+  // 类型配置工作区（参数子路由，无稳定 route: 码可校验；对齐 /tickets/:id 先例：
+  // 入口按钮挂 ticket:type:manage，真实边界在后端 L2/L3。精确段数不波及 /tickets/types 本页）
+  if (/^\/tickets\/types\/[^/]+\/edit$/.test(path)) return true
   // redirect 中转（/redirect/:path(.*)）——tags 刷新用，不参与权限
   // （精确前缀：'/redirect/' 起——裸 startsWith('/redirect') 会误豁免 '/redirector' 类路径）
   if (path === '/redirect' || path.startsWith('/redirect/')) return true

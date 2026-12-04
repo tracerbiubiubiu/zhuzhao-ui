@@ -166,8 +166,14 @@ export async function updateTicketTypeApi(input: {
   transition_meta?: unknown
   is_active?: boolean
   version?: number
-}): Promise<void> {
-  await request.post('/api/v1/ticket-types/update', input, { _silentError: true })
+}): Promise<{ version?: number } | undefined> {
+  // Core 成功响应 data=更新后类型（response.OK(c, t)）——携带新版本，供工作区并发核定；
+  // 旧调用方忽略返回值不受影响
+  const data: unknown = await request.post('/api/v1/ticket-types/update', input, { _silentError: true })
+  const version = (data as { version?: unknown } | null)?.version
+  if (typeof version === 'number' && Number.isSafeInteger(version)) return { version }
+  if (typeof version === 'string' && /^\d+$/.test(version)) return { version: Number(version) }
+  return undefined
 }
 
 /** 删除类型（有工单禁删 → 409+10005） */

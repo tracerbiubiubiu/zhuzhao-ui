@@ -5,6 +5,7 @@ import { normalizeTicketDefinition } from '@/api/ticket/instanceActions'
 import { newTicketOperationKey } from '@/api/ticket/operationKey'
 import { createTransitionSubmission } from './transitionSubmission'
 import { useRenderedRichtext } from './useRenderedRichtext'
+import { PRIORITY_LABELS, priorityLabel } from '../priority'
 import source from './index.vue?raw'
 
 vi.mock('@vea/request', () => ({ default: {} }))
@@ -46,6 +47,7 @@ function setupDetail(extra = {}, navigation: {
     '@/views/risk/items/RemediationCommandDialog.vue': {},
     './transitionSubmission': { createTransitionSubmission },
     './useRenderedRichtext': { useRenderedRichtext },
+    '../priority': { PRIORITY_LABELS, priorityLabel }, '@vueuse/core': { useMediaQuery: () => ref(false) },
     './relationSession': { createRelationSession: ({ active }: { active: () => boolean }) => {
       relationActive.mockImplementation(active)
       return { state: {}, reset: () => undefined }
@@ -56,6 +58,8 @@ function setupDetail(extra = {}, navigation: {
         isError: ref(false),
         error: ref(null),
         isSuccess: ref(true),
+        isFetching: ref(false),
+        refetch: vi.fn(async () => ({ data: undefined })),
         enabled: 'enabled' in options ? options.enabled : undefined,
       }),
       useQueryClient: () => ({ invalidateQueries: refresh }),

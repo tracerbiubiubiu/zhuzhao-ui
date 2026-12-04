@@ -1,3 +1,12 @@
+<script lang="ts">
+/**
+ * 工作区来源记忆（模块级，跨实例存活）：列表可能因 keep-alive 缓存语义被重挂载，
+ * 实例级变量会在返回时丢失——进入工作区时记下 code/路径/滚动，激活恢复滚动并回焦
+ * 原行「配置工作区」按钮（退出回原行，口径对齐工单列表/详情返回切片）
+ */
+let workspaceOrigin: { code: string; path: string; scrollTop: number } | undefined
+</script>
+
 <script setup lang="ts">
 /**
  * 类型配置三件套（P4-W4 S12——类型/字段/模板管理，FE2「管理全流程无 SQL」收口件）
@@ -12,8 +21,15 @@
  *   状态上若有工单则提示现有实例与草稿的规则差异；
  *   编辑框说明与S3a保持一致：实际流转受权限/条件/校验器约束；审批节点仍属S3b
  * - 乐观锁：类型/模板 version 回传 CAS（可省略——管理页应带上），409 → 保留草稿并提示重新读取
+ * - 定向修订：①类型/字段草稿改动后 Esc/关闭按钮等隐式关闭先给「继续编辑/
+ *   舍弃修改」选择（显式取消、无改动退出、保存后退出语义不变）；③JSON 源码校验失败
+ *   （含缺内置保留态）时焦点定位到出错输入并经 aria 关联错误框，校验与发布合同不变
+ * - 画布结构改动（未回写 JSON 的加状态/连线/改名）同入脏检查，
+ *   无效画布也视为改动且不被校验抹掉，视图平移/坐标不算；模板弹框同口径守卫；
+ *   图检查定位节点平移进「画布∩视口」可见切片（原生 200% 可识别，locateView.ts）
  */
-import { computed, nextTick, onBeforeUnmount, onDeactivated, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, reactive, ref, shallowRef, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { useTableFit } from '@vea/hooks'
 import { compareInt64Desc } from '@/utils/int64'
 import { usePermission } from '@/common/auth'
@@ -55,6 +71,43 @@ import { attachTabBoundary, claimDialogFocus, currentFocusOwner, holdFocusBelong
 defineOptions({ name: 'ticket_type_manage' })
 
 const queryClient = useQueryClient()
+const typeRouter = useRouter()
+
+function typeTableScrollContainer() {
+  return (ttTable.value?.$el as HTMLElement | undefined)
+    ?.querySelector<HTMLElement>('.el-table__body-wrapper .el-scrollbar__wrap')
+}
+
+function rememberWorkspaceOrigin(event: MouseEvent, code: string) {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.button !== 0) return
+  workspaceOrigin = { code, path: typeRouter.currentRoute.value.fullPath, scrollTop: typeTableScrollContainer()?.scrollTop ?? 0 }
+}
+
+function openWorkspace(event: MouseEvent, row: TicketTypeFullRow) {
+  rememberWorkspaceOrigin(event, row.code)
+  void typeRouter.push(`/tickets/types/${encodeURIComponent(row.code)}/edit`)
+}
+
+async function restoreWorkspaceOrigin() {
+  if (!workspaceOrigin || typeRouter.currentRoute.value.fullPath !== workspaceOrigin.path) return
+  const origin = workspaceOrigin
+  workspaceOrigin = undefined
+  // 重挂载场景下表格数据未到、行按钮未渲染——轮询等待入口出现（缓存激活时首轮即中）
+  for (let i = 0; i < 20; i++) {
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 150))
+    const scrollContainer = typeTableScrollContainer()
+    if (scrollContainer && origin.scrollTop) scrollContainer.scrollTop = origin.scrollTop
+    const entry = (ttTable.value?.$el as HTMLElement | undefined)
+      ?.querySelector<HTMLButtonElement>(`[data-workspace-entry="${CSS.escape(origin.code)}"]`)
+    if (entry) {
+      entry.focus({ preventScroll: true })
+      return
+    }
+  }
+}
+
+onActivated(() => { void restoreWorkspaceOrigin() })
 const { hasPerm } = usePermission()
 type TicketTypeManagementRow = TicketTypeFullRow & PublicationDraftMetadata
 
@@ -184,7 +237,7 @@ function publishedVersionText(row: TicketTypeManagementRow): string {
   return baseline ? baseline.expected_published_version || '未发布' : '待核实'
 }
 
-const typeDialog = reactive({ visible: false, isCreate: true, loading: false, error: '' })
+const typeDialog = reactive({ visible: false, isCreate: true, loading: false, error: '', errorFields: [] as ('states' | 'transitions')[] })
 const typeFormRef = ref<FormInstance>()
 const typeSession = ref(0)
 
@@ -192,6 +245,7 @@ function closeTypeDialog() {
   typeSession.value++
   typeDialog.visible = false
   typeDialog.loading = false
+  typeBaseline.value = ''
 }
 
 onDeactivated(closeTypeDialog)
@@ -206,17 +260,70 @@ const typeForm = reactive({
   statesText: '', transitionsText: '', version: 0,
 })
 
+// ─── 隐式关闭守卫（改名称后 Esc 无确认即关闭、重开丢输入；
+// 画布新增业务状态未回写 JSON 时直关丢状态）───
+// before-close 只接 Esc/关闭按钮两路隐式关闭（遮罩关闭已禁）；取消按钮、无改动退出、
+// 保存成功后关闭仍直关（原语义）。脏检查两路并集：表单快照基线（标量+超时行）与画布
+// 结构基线（打开时加载结果；只比 states/transitions 结构，视图平移/坐标/初始化不算）。
+// 画布无效（编辑中断的非法图）同样视为改动——绝不借校验回写抹掉无效草稿。
+const typeBaseline = ref('')
+const typeCanvasBaseline = ref('')
+const canvasBaselinePending = ref(false)
+
+function typeDraftSnapshot(): string {
+  return JSON.stringify({
+    form: {
+      id: typeForm.id, code: typeForm.code, name: typeForm.name, description: typeForm.description,
+      is_active: typeForm.is_active, statesText: typeForm.statesText, transitionsText: typeForm.transitionsText, version: typeForm.version,
+    },
+    meta: metaRows.value,
+  })
+}
+
+/** 画布结构规范化（键序与出边序无关），与坐标无关 */
+function canonicalGraph(states: string[], transitions: Adjacency): string {
+  const edges = Object.keys(transitions).sort()
+    .map((k) => `${k}:${[...(transitions[k] ?? [])].sort().join(',')}`)
+    .join('|')
+  return `${states.join(',')}#${edges}`
+}
+
+function canvasDirty(): boolean {
+  if (graphMode.value !== 'canvas' || !typeCanvasBaseline.value) return false
+  const r = flowRef.value?.serialize()
+  if (!r) return false
+  if (!r.ok) return true
+  return canonicalGraph(r.states, r.transitions) !== typeCanvasBaseline.value
+}
+
+async function guardTypeClose(done: () => void) {
+  if (typeDialog.loading || typeBaseline.value === '') return done()
+  const textClean = typeBaseline.value === typeDraftSnapshot()
+  if (textClean && !canvasDirty()) return done()
+  try {
+    await ElMessageBox.confirm('类型草稿有尚未保存的修改，关闭后本次输入将丢失。', '未保存的类型草稿', {
+      type: 'warning', confirmButtonText: '舍弃修改', confirmButtonClass: 'el-button--danger', cancelButtonText: '继续编辑', autofocus: false,
+    })
+  } catch {
+    return // 继续编辑——留在弹框
+  }
+  done()
+}
+
 function openTypeCreate() {
   typeSession.value++
-  Object.assign(typeDialog, { visible: true, isCreate: true, loading: false, error: '' })
+  Object.assign(typeDialog, { visible: true, isCreate: true, loading: false, error: '', errorFields: [] })
   Object.assign(typeForm, { id: '', code: '', name: '', description: '', is_active: true, statesText: '', transitionsText: '', version: 0 })
   metaRows.value = []
   preservedMeta.value = {}
+  typeBaseline.value = typeDraftSnapshot()
+  typeCanvasBaseline.value = ''
+  canvasBaselinePending.value = false
 }
 
 function openTypeEdit(row: TicketTypeFullRow) {
   const session = ++typeSession.value
-  Object.assign(typeDialog, { visible: true, isCreate: false, loading: false, error: '' })
+  Object.assign(typeDialog, { visible: true, isCreate: false, loading: false, error: '', errorFields: [] })
   Object.assign(typeForm, {
     id: row.id, code: row.code, name: row.name, description: row.description, is_active: row.is_active,
     statesText: row.states ? JSON.stringify(row.states, null, 0) : '',
@@ -227,6 +334,9 @@ function openTypeEdit(row: TicketTypeFullRow) {
   originalStates.value = Array.isArray(row.states) ? (row.states as unknown[]).filter((s): s is string => typeof s === 'string') : []
   loadMetaFromRow(row.transition_meta)
   graphMode.value = 'canvas'
+  typeBaseline.value = typeDraftSnapshot()
+  typeCanvasBaseline.value = ''
+  canvasBaselinePending.value = true
   void nextTick().then(() => {
     if (isCurrentTypeSession(session)) return loadCanvasFromText()
   })
@@ -247,21 +357,56 @@ const graphMode = ref<'canvas' | 'json'>('canvas')
 const flowRef = ref<InstanceType<typeof FlowGraphDesigner>>()
 const originalStates = ref<string[]>([])
 
+// JSON 校验错误与出错输入的关联（缺保留态等校验失败时键盘用户要能定位到输入）
+const statesInputRef = shallowRef<{ focus: () => void }>()
+const transitionsInputRef = shallowRef<{ focus: () => void }>()
+
+/** 错误与出错输入成对更新：errorFields 驱动 aria 关联与保存失败后的焦点定位 */
+function setTypeError(message: string, fields: ('states' | 'transitions')[] = []) {
+  typeDialog.error = message
+  typeDialog.errorFields = fields
+}
+
+/** 合同错误按文案归类出错输入（mapper 镜像文案以 states/transitions 开头；未知归两侧） */
+function contractErrorFields(errs: string[]): ('states' | 'transitions')[] {
+  const fields = new Set<'states' | 'transitions'>()
+  for (const e of errs) {
+    if (e.startsWith('transitions')) fields.add('transitions')
+    else if (e.startsWith('states')) fields.add('states')
+    else { fields.add('states'); fields.add('transitions') }
+  }
+  return [...fields]
+}
+
+/** 保存失败于 JSON 校验时把焦点移到第一个出错输入（仅源码模式；会话已切换则放弃） */
+async function focusJsonError(session: number) {
+  const field = typeDialog.errorFields[0]
+  if (!field || graphMode.value !== 'json') return
+  await nextTick()
+  if (!isCurrentTypeSession(session)) return
+  const input = field === 'states' ? statesInputRef.value : transitionsInputRef.value
+  input?.focus()
+}
+
 /** 文本框 → 结构化图（空文本=后端默认六态图镜像）；返回 null 时已把错误写入 typeDialog.error */
 function graphFromText(): { states: string[]; transitions: Adjacency } | null {
   const states = parseJsonText(typeForm.statesText)
   const transitions = parseJsonText(typeForm.transitionsText)
   if (!states.ok || !transitions.ok) {
-    typeDialog.error = 'states/transitions 须为合法 JSON'
+    setTypeError('states/transitions 须为合法 JSON', [
+      ...(!states.ok ? ['states' as const] : []),
+      ...(!transitions.ok ? ['transitions' as const] : []),
+    ])
     return null
   }
   const s = states.value === undefined ? [...DEFAULT_STATES] : states.value
   const t = transitions.value === undefined ? structuredClone(DEFAULT_TRANSITIONS) : transitions.value
   const errs = validateTicketTypeContract(s, t)
   if (errs.length) {
-    typeDialog.error = errs.join('；')
+    setTypeError(errs.join('；'), contractErrorFields(errs))
     return null
   }
+  typeDialog.errorFields = []
   return { states: s as string[], transitions: t as Adjacency }
 }
 
@@ -273,7 +418,14 @@ async function loadCanvasFromText() {
     return
   }
   typeDialog.error = ''
+  typeDialog.errorFields = []
   await flowRef.value?.load(g.states, g.transitions)
+  if (canvasBaselinePending.value) {
+    // 打开时的画布结构基线；此后模式往返不再重捕（否则会抹掉画布改动的脏标记）
+    canvasBaselinePending.value = false
+    const r = flowRef.value?.serialize()
+    typeCanvasBaseline.value = r?.ok ? canonicalGraph(r.states, r.transitions) : ''
+  }
 }
 
 /** 画布 → 文本框；失败返回 false（错误已写入 typeDialog.error） */
@@ -281,12 +433,13 @@ function syncCanvasToText(): boolean {
   const r = flowRef.value?.serialize()
   if (!r) return true
   if (!r.ok) {
-    typeDialog.error = r.errors.map((e) => e.message).join('；')
+    setTypeError(r.errors.map((e) => e.message).join('；'), contractErrorFields(r.errors.map((e) => e.message)))
     return false
   }
   typeForm.statesText = JSON.stringify(r.states)
   typeForm.transitionsText = JSON.stringify(r.transitions)
   typeDialog.error = ''
+  typeDialog.errorFields = []
   return true
 }
 
@@ -332,7 +485,7 @@ function removeMetaRow(idx: number) {
 function serializeMeta(states: string[]): Record<string, unknown> | null {
   const r = buildTransitionMeta(metaRows.value, states, preservedMeta.value)
   if (!r.ok) {
-    typeDialog.error = r.error
+    setTypeError(r.error)
     return null
   }
   const notices: string[] = []
@@ -403,9 +556,14 @@ async function submitType() {
   const fields = { code, name, description: description || undefined, is_active }
   typeDialog.loading = true
   typeDialog.error = ''
+  typeDialog.errorFields = []
   try {
     const edit = isCreate ? null : snapshotTypeGraph()
-    if (!isCreate && !edit) return
+    if (!isCreate && !edit) {
+      // JSON 校验失败：焦点定位到第一个出错输入，草稿与校验合同不变
+      void focusJsonError(session)
+      return
+    }
     const valid = await typeFormRef.value?.validate().catch(() => false)
     if (!valid || !isCurrentTypeSession(session)) return
 
@@ -428,9 +586,11 @@ async function submitType() {
       typeDialog.error = isCreate
         ? `${resp?.message || '创建冲突'}；草稿已保留，请核对后重试`
         : '类型已变化，草稿已保留；请先复制草稿，关闭弹窗后从列表重新打开「编辑」，核对最新配置后再提交'
+      typeDialog.errorFields = []
       await queryClient.invalidateQueries({ queryKey: ['ticket', 'types'] })
     } else {
       typeDialog.error = resp?.message ?? '保存失败，请稍后重试'
+      typeDialog.errorFields = []
     }
   } finally {
     if (session === typeSession.value) typeDialog.loading = false
@@ -471,6 +631,23 @@ const fieldEditor = createDesignerState()
 const fieldRows = fieldEditor.fields
 let fieldsSession = 0
 
+// 字段草稿隐式关闭守卫（改字段标签后 Esc 无确认即关闭）——基线=加载完成时的
+// serialize 快照；保存成功/取消按钮仍直关。加载中/未就绪一律直放行（无草稿可丢）。
+const fieldsBaseline = ref('')
+
+async function guardFieldsClose(done: () => void) {
+  const clean = fieldsBaseline.value === '' || fieldsBaseline.value === JSON.stringify(fieldEditor.serialize())
+  if (fieldsDialog.loading || !fieldsDialog.ready || clean) return done()
+  try {
+    await ElMessageBox.confirm('字段草稿有尚未保存的修改，关闭后本次输入将丢失。', '未保存的字段草稿', {
+      type: 'warning', confirmButtonText: '舍弃修改', confirmButtonClass: 'el-button--danger', cancelButtonText: '继续编辑', autofocus: false,
+    })
+  } catch {
+    return // 继续编辑——留在弹框
+  }
+  done()
+}
+
 async function openFields(row: TicketTypeFullRow) {
   const session = ++fieldsSession
   Object.assign(fieldsDialog, {
@@ -478,6 +655,7 @@ async function openFields(row: TicketTypeFullRow) {
     id: row.id, code: row.code, name: row.name, version: 0,
   })
   fieldEditor.loadFromDefs([])
+  fieldsBaseline.value = ''
   try {
     // 先读当前父版本，再取字段。两次读取间发生的写入仍由服务端 CAS 拒绝。
     const types = (await listTicketTypesApi()) as TicketTypeFullRow[]
@@ -489,6 +667,7 @@ async function openFields(row: TicketTypeFullRow) {
     if (session !== fieldsSession || !fieldsDialog.visible) return
     if (fields.some((field) => field.type_code !== row.code)) throw new Error('字段与类型不匹配')
     fieldEditor.loadFromDefs(fields)
+    fieldsBaseline.value = JSON.stringify(fieldEditor.serialize())
     Object.assign(fieldsDialog, { name: current.name, version: current.version, ready: true })
   } catch {
     if (session === fieldsSession && fieldsDialog.visible) fieldsDialog.error = '字段加载失败，请关闭后重试'
@@ -568,7 +747,7 @@ const tplDialog = reactive({ visible: false, isCreate: true, loading: false, err
 const tplFormRef = ref<FormInstance>()
 let tplSession = 0
 const currentTpl = (session: number) => session === tplSession && tplDialog.visible
-function closeTplDialog() { ++tplSession; tplDialog.visible = false; tplDialog.loading = false }
+function closeTplDialog() { ++tplSession; tplDialog.visible = false; tplDialog.loading = false; tplBaseline.value = '' }
 onDeactivated(closeTplDialog)
 onBeforeUnmount(closeTplDialog)
 const tplForm = reactive({
@@ -576,6 +755,22 @@ const tplForm = reactive({
   default_sla_minutes: undefined as number | undefined,
   default_fields_text: '', org_id: '', version: 0,
 })
+
+// 模板草稿隐式关闭守卫（改模板名按 Esc 无提示丢输入）——口径与类型守卫一致：
+// 显式取消与保存成功直关；加载中/无基线直放行。
+const tplBaseline = ref('')
+
+async function guardTplClose(done: () => void) {
+  if (tplDialog.loading || tplBaseline.value === '' || tplBaseline.value === JSON.stringify({ ...tplForm })) return done()
+  try {
+    await ElMessageBox.confirm('模板草稿有尚未保存的修改，关闭后本次输入将丢失。', '未保存的模板草稿', {
+      type: 'warning', confirmButtonText: '舍弃修改', confirmButtonClass: 'el-button--danger', cancelButtonText: '继续编辑', autofocus: false,
+    })
+  } catch {
+    return // 继续编辑——留在弹框
+  }
+  done()
+}
 
 const tplRules = computed(() => ({
   code: [{ required: true, message: '请输入模板编码' }, { max: 50, message: '不超过 50 字' }],
@@ -588,6 +783,7 @@ function openTplCreate() {
   ++tplSession
   Object.assign(tplDialog, { visible: true, isCreate: true, loading: false, error: '' })
   Object.assign(tplForm, { id: '', code: '', name: '', type_code: '', default_priority: 3, default_sla_minutes: undefined, default_fields_text: '', org_id: '', version: 0 })
+  tplBaseline.value = JSON.stringify({ ...tplForm })
 }
 
 function openTplEdit(row: TicketTemplateRow) {
@@ -600,6 +796,7 @@ function openTplEdit(row: TicketTemplateRow) {
     default_fields_text: row.default_fields ? JSON.stringify(row.default_fields) : '',
     org_id: row.org_id, version: row.version,
   })
+  tplBaseline.value = JSON.stringify({ ...tplForm })
 }
 
 async function submitTpl() {
@@ -722,8 +919,9 @@ useTableFit(tplTable, () => pagedTplRows.value)
                 <template v-else>{{ row[col.prop] }}</template>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="246" fixed="right">
+            <el-table-column label="操作" width="316" fixed="right">
               <template #default="{ row }">
+                <el-button v-permission="'ticket:type:manage'" link type="primary" size="small" data-testid="type-workspace-entry" :data-workspace-entry="(row as TicketTypeFullRow).code" @click="openWorkspace($event, row as TicketTypeFullRow)">配置工作区</el-button>
                 <el-button v-permission="'ticket:type:manage'" link type="primary" size="small" @click="openTypeEdit(row as TicketTypeFullRow)">编辑</el-button>
                 <el-button v-permission="'ticket:type:manage'" link type="primary" size="small" @click="openFields(row as TicketTypeFullRow)">字段配置</el-button>
                 <el-button v-permission="definitionPublicationPermission" link type="primary" size="small" @click="publication.open(row as TicketTypeManagementRow)">发布规则</el-button>
@@ -822,8 +1020,9 @@ useTableFit(tplTable, () => pagedTplRows.value)
       </template>
     </el-dialog>
 
-    <!-- 类型新建/编辑（states/transitions=画布模式默认 + JSON 源码模式专家兜底——S2 B2-2） -->
-    <el-dialog :close-on-click-modal="false" v-model="typeDialog.visible" :title="typeDialog.isCreate ? '新建类型' : '编辑类型'" :width="typeDialog.isCreate ? '600px' : '980px'">
+    <!-- 类型新建/编辑（states/transitions=画布模式默认 + JSON 源码模式专家兜底——S2 B2-2；
+         隐式关闭（Esc/关闭按钮）经 before-close 守卫留/弃，取消与保存成功仍直关） -->
+    <el-dialog :close-on-click-modal="false" :before-close="guardTypeClose" v-model="typeDialog.visible" :title="typeDialog.isCreate ? '新建类型' : '编辑类型'" :width="typeDialog.isCreate ? '600px' : '980px'">
       <p class="mb-3">流程与字段先保存为草稿，从工单类型列表的「发布规则」预览并发布。</p>
       <el-form ref="typeFormRef" :model="typeForm" :inert="typeDialog.loading" label-width="110px">
         <el-form-item label="编码" required>
@@ -853,10 +1052,18 @@ useTableFit(tplTable, () => pagedTplRows.value)
           </div>
           <template v-if="graphMode === 'json'">
             <el-form-item label="states(JSON)">
-              <el-input v-model="typeForm.statesText" type="textarea" :rows="3" placeholder='["open","assigned",...]' />
+              <el-input
+                ref="statesInputRef" v-model="typeForm.statesText" type="textarea" :rows="3" placeholder='["open","assigned",...]'
+                :aria-invalid="typeDialog.errorFields.includes('states') ? 'true' : undefined"
+                :aria-describedby="typeDialog.errorFields.includes('states') ? 'type-dialog-error' : undefined"
+              />
             </el-form-item>
             <el-form-item label="transitions(JSON)">
-              <el-input v-model="typeForm.transitionsText" type="textarea" :rows="4" placeholder='{"open":["assigned","closed"],...}' />
+              <el-input
+                ref="transitionsInputRef" v-model="typeForm.transitionsText" type="textarea" :rows="4" placeholder='{"open":["assigned","closed"],...}'
+                :aria-invalid="typeDialog.errorFields.includes('transitions') ? 'true' : undefined"
+                :aria-describedby="typeDialog.errorFields.includes('transitions') ? 'type-dialog-error' : undefined"
+              />
             </el-form-item>
           </template>
           <!-- S10 B10-4 节点超时与催办（transition_meta 表单化编辑面——超时扫描器消费） -->
@@ -909,17 +1116,17 @@ useTableFit(tplTable, () => pagedTplRows.value)
           />
         </template>
       </el-form>
-      <el-alert v-if="typeDialog.error" :title="typeDialog.error" type="error" show-icon class="mb-2" :closable="false" />
+      <el-alert v-if="typeDialog.error" id="type-dialog-error" role="alert" :title="typeDialog.error" type="error" show-icon class="mb-2" :closable="false" />
       <template #footer>
         <el-button @click="typeDialog.visible = false">取消</el-button>
         <el-button type="primary" :loading="typeDialog.loading" @click="submitType">保存草稿</el-button>
       </template>
     </el-dialog>
 
-    <!-- 字段编辑器（全量替换——危险确认） -->
+    <!-- 字段编辑器（全量替换——危险确认；隐式关闭经 before-close 守卫留/弃，取消与保存成功仍直关） -->
     <el-dialog
       v-model="fieldsDialog.visible" :close-on-click-modal="false" :close-on-press-escape="!fieldsDialog.saving"
-      :show-close="!fieldsDialog.saving" :title="`字段配置 — ${fieldsDialog.name}`" width="960px"
+      :show-close="!fieldsDialog.saving" :before-close="guardFieldsClose" :title="`字段配置 — ${fieldsDialog.name}`" width="960px"
     >
       <div v-if="fieldsDialog.loading" v-loading="true" class="h-20">正在加载字段配置</div>
       <el-tabs v-if="fieldsDialog.ready" v-model="fieldsDialog.mode" v-loading="fieldsDialog.saving">
@@ -985,8 +1192,8 @@ useTableFit(tplTable, () => pagedTplRows.value)
       </template>
     </el-dialog>
 
-    <!-- 模板新建/编辑 -->
-    <el-dialog :close-on-click-modal="false" v-model="tplDialog.visible" :title="tplDialog.isCreate ? '新建模板' : '编辑模板'" width="560px">
+    <!-- 模板新建/编辑（隐式关闭经 before-close 守卫留/弃；取消与保存成功仍直关） -->
+    <el-dialog :close-on-click-modal="false" :before-close="guardTplClose" v-model="tplDialog.visible" :title="tplDialog.isCreate ? '新建模板' : '编辑模板'" width="560px">
       <el-form ref="tplFormRef" :model="tplForm" :rules="tplRules" label-width="120px">
         <el-form-item label="编码" prop="code">
           <el-input v-model="tplForm.code" :disabled="!tplDialog.isCreate" maxlength="50" />

@@ -71,6 +71,10 @@ function publishFixture(opts?: { controlledTicks?: boolean }) {
     } : {}),
     },
     '@vea/hooks': { useTableFit: () => {} },
+    'vue-router': {
+      useRouter: () => ({ currentRoute: vue.ref({ fullPath: '/tickets/types' }), push: vi.fn(), back: vi.fn(), options: { history: { state: {} } } }),
+      onBeforeRouteLeave: () => {},
+    },
     '@/utils/int64': { compareInt64Desc: () => 0 },
     'element-plus': elementPlusLib,
     '@tanstack/vue-query': { useQueryClient: () => ({ invalidateQueries: vi.fn() }), useQuery: () => ({ data: vue.ref([]) }) },
@@ -454,5 +458,73 @@ describe('发布流程规则弹框（受控模板断言）', () => {
     await submitting
     await settle()
     expect(publishDialog(page).props['close-on-press-escape']).toBe(true)
+  })
+})
+
+/** 收集全部匹配 vnode（findNode 只回首个且不进组件 slots；弹框内容断言需逐个下钻）。 */
+function findAllNodes(node: any, predicate: (node: any) => boolean, out: any[] = []): any[] {
+  if (Array.isArray(node)) { node.forEach((child) => findAllNodes(child, predicate, out)); return out }
+  if (!node || typeof node !== 'object') return out
+  if (predicate(node)) out.push(node)
+  const children = node.children
+  if (Array.isArray(children)) for (const child of children) findAllNodes(child, predicate, out)
+  else if (typeof children === 'function') findAllNodes(children(), predicate, out)
+  else if (children && typeof children === 'object') {
+    for (const slot of Object.values(children)) {
+      if (typeof slot === 'function') {
+        // 深钻时无关子树（如懒加载表格槽）可能在纯 vnode 渲染环境取不到绑定，跳过即可
+        try { findAllNodes((slot as () => unknown)(), predicate, out) } catch { /* 与断言无关的子树 */ }
+      } else if (slot != null && !Array.isArray(slot) && typeof slot === 'object') findAllNodes(slot, predicate, out)
+    }
+  }
+  return out
+}
+
+// 隐式关闭守卫接线与 JSON 校验错误关联的真实模板断言。
+// 行为细节（留/弃、焦点移动）由 stableTarget.test.ts 承载；真实 Esc/Tab 与焦点落点由浏览器验收负责。
+describe('类型/字段弹框关闭守卫接线与 JSON 错误关联（受控模板断言）', () => {
+  const typeRow = { id: '101', code: 'sample', name: '合成类型', description: '', is_active: true, version: 1, states: ['open', 'assigned', 'closed'], transitions: { open: ['assigned', 'closed'], assigned: ['closed'], closed: ['open'] }, transition_meta: {} }
+
+  it('类型/字段/模板弹框经 before-close 守卫隐式关闭；发布弹框不挂守卫', () => {
+    const { page } = publishFixture()
+    ;(page as any).openTypeEdit(typeRow)
+    const dialogs = findAllNodes(renderPage(source, page), (node: any) => node.type === elementPlus.ElDialog)
+    expect(dialogs.length).toBe(4)
+    const guarded = dialogs.filter((node) => typeof node.props['before-close'] === 'function')
+    expect(guarded.length, '类型/字段/模板三个弹框挂守卫').toBe(3)
+    const typeDialog = dialogs.find((node) => node.props.width === '600px' || node.props.width === '980px')
+    expect(typeDialog?.props['before-close'], '类型弹框守卫=guardTypeClose').toBe((page as any).guardTypeClose)
+    const fieldsDialog = dialogs.find((node) => String(node.props.title ?? '').startsWith('字段配置 — '))
+    expect(fieldsDialog?.props['before-close'], '字段弹框守卫=guardFieldsClose').toBe((page as any).guardFieldsClose)
+    const tplDialog = dialogs.find((node) => node.props.title === '新建模板' || node.props.title === '编辑模板')
+    expect(tplDialog?.props['before-close'], '模板弹框守卫=guardTplClose').toBe((page as any).guardTplClose)
+    const publishDialogNode = dialogs.find((node) => node.props.title === '发布流程规则')
+    expect(publishDialogNode?.props['before-close'], '发布弹框协议已验收，不挂守卫').toBeUndefined()
+  })
+
+  it('JSON 校验错误关联：出错的 states/transitions 输入挂 aria-invalid 与 describedby，错误框带 id/role', () => {
+    const { page } = publishFixture()
+    ;(page as any).openTypeEdit(typeRow)
+    ;(page as any).graphMode.value = 'json'
+    ;(page as any).typeDialog.error = 'states 必须保留内置状态 "open"（建票、分派及关闭所需）'
+    ;(page as any).typeDialog.errorFields = ['states', 'transitions']
+    const tree = renderPage(source, page)
+    const alert = findNode(tree, (node: any) => node.type === elementPlus.ElAlert && node.props?.id === 'type-dialog-error')
+      ?? findAllNodes(tree, (node: any) => node.type === elementPlus.ElAlert && node.props?.id === 'type-dialog-error')[0]
+    expect(alert, '错误框应有稳定 id 供 aria-describedby 关联').toBeDefined()
+    expect(alert.props.role, '错误框以 alert 角色播报').toBe('alert')
+    const linked = findAllNodes(tree, (node: any) => node.type === elementPlus.ElInput && node.props?.['aria-describedby'] === 'type-dialog-error')
+    expect(linked.length, '两个 JSON 输入都关联错误框').toBe(2)
+    for (const input of linked) expect(input.props['aria-invalid']).toBe('true')
+  })
+
+  it('无 JSON 错误时不挂 aria 关联（避免误导读屏）', () => {
+    const { page } = publishFixture()
+    ;(page as any).openTypeEdit(typeRow)
+    ;(page as any).graphMode.value = 'json'
+    const tree = renderPage(source, page)
+    const linked = findAllNodes(tree, (node: any) => node.type === elementPlus.ElInput && node.props?.['aria-describedby'] === 'type-dialog-error')
+    expect(linked.length).toBe(0)
+    expect(findAllNodes(tree, (node: any) => node.type === elementPlus.ElAlert && node.props?.id === 'type-dialog-error').length).toBe(0)
   })
 })

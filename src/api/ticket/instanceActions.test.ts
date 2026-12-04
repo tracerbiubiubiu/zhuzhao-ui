@@ -116,6 +116,24 @@ it('仅采用与当前工单和修订配对的服务端专项动作布尔值', a
   }
 })
 
+it('分派资格仅在显式布尔时随能力返回，缺省即为未知', async () => {
+  const definition = normalizeTicketDefinition(detail)
+  const base = { ticket_id: '1', revision: '12', actions: [], capabilities: { transfer: true, withdraw: false } }
+  vi.mocked(request.get).mockResolvedValueOnce(
+    { ...base, capabilities: { ...base.capabilities, assign: true, unassign: false } } as never)
+  expect((await getInstanceActionsApi('1', definition)).capabilities)
+    .toEqual({ transfer: true, withdraw: false, assign: true, unassign: false })
+
+  vi.mocked(request.get).mockResolvedValueOnce(
+    { ...base, capabilities: { ...base.capabilities, assign: 'true', unassign: false } } as never)
+  expect((await getInstanceActionsApi('1', definition)).capabilities)
+    .toEqual({ transfer: true, withdraw: false, unassign: false })
+  vi.mocked(request.get).mockResolvedValueOnce(
+    { ...base, capabilities: { ...base.capabilities, assign: true, unassign: 1 } } as never)
+  expect((await getInstanceActionsApi('1', definition)).capabilities)
+    .toEqual({ transfer: true, withdraw: false, assign: true })
+})
+
 it('保留已绑定撤回边的必填说明合同', async () => {
   const definition = normalizeTicketDefinition(detail)
   vi.mocked(request.get).mockResolvedValueOnce({

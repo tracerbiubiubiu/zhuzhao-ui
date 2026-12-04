@@ -119,9 +119,19 @@ function normalizeAction(value: unknown, fields: Map<string, TicketTypeFieldDef>
   }
 }
 
+export interface TicketCapabilities {
+  transfer: boolean
+  withdraw: boolean
+  withdrawCommentRequired?: boolean
+  /** 当前会话/主体/单据修订下能否进入分派（显式布尔才给出；缺省=未知） */
+  assign?: boolean
+  /** 当前会话/主体/单据修订下能否进入取消分派（显式布尔才给出；缺省=未知） */
+  unassign?: boolean
+}
+
 export async function getInstanceActionsApi(id: string, definition: TicketDefinition): Promise<{
   actions: InstanceAction[]
-  capabilities?: { transfer: boolean; withdraw: boolean; withdrawCommentRequired?: boolean }
+  capabilities?: TicketCapabilities
   fields: TicketTypeFieldDef[]
 }> {
   if (definition.resolution === 'degraded') return { actions: [], fields: [] }
@@ -153,7 +163,9 @@ export async function getInstanceActionsApi(id: string, definition: TicketDefini
   const capabilities = body.ticket_id === id && body.revision === definition.revision && isObject(caps)
     && typeof caps.transfer === 'boolean' && typeof caps.withdraw === 'boolean'
     ? { transfer: caps.transfer, withdraw: caps.withdraw,
-      ...(caps.withdraw_comment_required === true && { withdrawCommentRequired: true }) }
+      ...(caps.withdraw_comment_required === true && { withdrawCommentRequired: true }),
+      ...(typeof caps.assign === 'boolean' && { assign: caps.assign }),
+      ...(typeof caps.unassign === 'boolean' && { unassign: caps.unassign }) }
     : undefined
   return { actions, fields: [...fields.values()], capabilities }
 }

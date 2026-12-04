@@ -43,7 +43,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 
-const { content, draftRestored, draftTimestamp, clearDraft, discardDraft } = useRichtextDraft(
+const { content, draftRestored, draftTimestamp, clearDraft, discardDraft, flushDraft } = useRichtextDraft(
   () => props.modelValue,
   () => props.draftKey,
   (value) => emit('update:modelValue', value),
@@ -75,7 +75,7 @@ async function onUploadImg(files: File[], callback: (urls: string[]) => void) {
   callback(urls)
 }
 
-defineExpose({ clearDraft })
+defineExpose({ clearDraft, flushDraft })
 </script>
 
 <style scoped>

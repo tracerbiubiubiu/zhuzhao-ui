@@ -12,6 +12,7 @@ import * as meta from './transitionMeta'
 import * as publication from './definitionPublication'
 import * as publishFocus from './publishFocus'
 import { definitionPublicationPermission, readDraftRevision, readPublicationBaseline } from '@/api/ticket/definitionPublication'
+import { settle } from '@/test/sfcHarness'
 import source from './index.vue?raw'
 
 vi.mock('@vea/request', () => ({ default: {} }))
@@ -38,6 +39,10 @@ function fixture() {
   }
   const libs: Record<string, unknown> = {
     vue: { ...vue, onDeactivated: () => {}, onBeforeUnmount: () => {} }, '@vea/hooks': { useTableFit: () => {} },
+    'vue-router': {
+      useRouter: () => ({ currentRoute: vue.ref({ fullPath: '/tickets/types' }), push: vi.fn(), back: vi.fn(), options: { history: { state: {} } } }),
+      onBeforeRouteLeave: () => {},
+    },
     '@/utils/int64': { compareInt64Desc: () => 0 },
     'element-plus': { ElMessage: message, ElMessageBox: { confirm } },
     '@tanstack/vue-query': { useQueryClient: () => ({ invalidateQueries }), useQuery: () => ({ data: vue.ref([]) }) },
@@ -181,3 +186,243 @@ describe('配置稳定目标的产品请求路径', () => {
   expect(api.updateTicketTemplateApi).not.toHaveBeenCalled()
   expect(page.tplDialog.visible).toBe(true); expect(page.tplForm.id).toBe('202')
  })
+
+// - ①名称/字段标签等草稿改动后，Esc/关闭按钮/遮罩等隐式关闭须先给「继续编辑/舍弃修改」
+//   的选择；显式取消、无改动退出、保存后退出的原语义不变。
+// - ③JSON 源码模式校验失败（含缺内置保留态）时，键盘用户能被定位到出错输入并经
+//   aria 关联获知错误；校验与发布合同本身不变。
+const fieldsDef = { id: '501', type_code: 'sample', field_key: 'sample_env', field_label: '合成环境', field_type: 'input' as const, required: false, sort_order: 0 }
+
+function stubJsonInputs(page: any) {
+  page.statesInputRef.value = { focus: vi.fn() }
+  page.transitionsInputRef.value = { focus: vi.fn() }
+  return { states: page.statesInputRef.value as { focus: ReturnType<typeof vi.fn> }, transitions: page.transitionsInputRef.value as { focus: ReturnType<typeof vi.fn> } }
+}
+
+describe('类型/字段草稿隐式关闭守卫与 JSON 校验错误定位', () => {
+  it('类型名称改动后隐式关闭先给留/弃：舍弃→放行关闭，继续→留在弹框', async () => {
+    const { page, confirm } = fixture()
+    page.openTypeEdit(type)
+    page.typeForm.name = '改名草稿'
+    const done = vi.fn()
+    await page.guardTypeClose(done)
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('尚未保存'), '未保存的类型草稿',
+      expect.objectContaining({ confirmButtonText: '舍弃修改', cancelButtonText: '继续编辑', autofocus: false }),
+    )
+    expect(done).toHaveBeenCalledTimes(1)
+    expect(page.typeDialog.visible).toBe(true)
+    const doneStay = vi.fn()
+    confirm.mockRejectedValueOnce('cancel')
+    await page.guardTypeClose(doneStay)
+    expect(doneStay).not.toHaveBeenCalled()
+    expect(confirm).toHaveBeenCalledTimes(2)
+  })
+  it('类型无改动隐式关闭直接放行，不弹确认（新建与编辑同语义）', async () => {
+    const { page, confirm } = fixture()
+    page.openTypeEdit(type)
+    const doneEdit = vi.fn()
+    await page.guardTypeClose(doneEdit)
+    expect(doneEdit).toHaveBeenCalledTimes(1)
+    page.openTypeCreate()
+    const doneCreate = vi.fn()
+    await page.guardTypeClose(doneCreate)
+    expect(doneCreate).toHaveBeenCalledTimes(1)
+    expect(confirm).not.toHaveBeenCalled()
+  })
+  it('states/transitions 文本与超时行改动同属草稿改动，隐式关闭先留/弃', async () => {
+    const { page, confirm } = fixture()
+    page.openTypeEdit(type)
+    page.typeForm.statesText = '["open","assigned","closed","键盘加的状态"]'
+    const doneText = vi.fn()
+    await page.guardTypeClose(doneText)
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(doneText).toHaveBeenCalledTimes(1)
+    page.openTypeEdit(type)
+    confirm.mockClear()
+    page.addMetaRow()
+    const doneMeta = vi.fn()
+    await page.guardTypeClose(doneMeta)
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(doneMeta).toHaveBeenCalledTimes(1)
+  })
+  it('字段标签改动后隐式关闭先给留/弃；无改动直放行', async () => {
+    const { page, api, confirm } = fixture()
+    api.getTicketTypeFieldsApi.mockResolvedValueOnce([fieldsDef as never])
+    await page.openFields(type)
+    const doneClean = vi.fn()
+    await page.guardFieldsClose(doneClean)
+    expect(doneClean).toHaveBeenCalledTimes(1)
+    expect(confirm).not.toHaveBeenCalled()
+    page.fieldEditor.update(0, { field_label: '标签改动草稿' })
+    const doneDirty = vi.fn()
+    await page.guardFieldsClose(doneDirty)
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('尚未保存'), '未保存的字段草稿',
+      expect.objectContaining({ confirmButtonText: '舍弃修改', cancelButtonText: '继续编辑' }),
+    )
+    expect(doneDirty).toHaveBeenCalledTimes(1)
+    const doneStay = vi.fn()
+    confirm.mockRejectedValueOnce('cancel')
+    await page.guardFieldsClose(doneStay)
+    expect(doneStay).not.toHaveBeenCalled()
+  })
+  it('类型保存成功后直接关闭，不触发隐式关闭确认（原语义）', async () => {
+    const { page, confirm } = fixture()
+    page.openTypeEdit(type)
+    page.graphMode.value = 'json'
+    await page.submitType()
+    expect(page.typeDialog.visible).toBe(false)
+    expect(confirm).not.toHaveBeenCalled()
+  })
+  it('JSON 缺保留态：错误上屏并定位 states 输入，焦点离开保存按钮且草稿保留', async () => {
+    const { page } = fixture()
+    page.openTypeEdit(type)
+    page.graphMode.value = 'json'
+    const inputs = stubJsonInputs(page)
+    // 自洽图整体去掉 open（states/transitions 同步删，只欠内置保留态约束）
+    page.typeForm.statesText = JSON.stringify(['assigned', 'closed'])
+    page.typeForm.transitionsText = JSON.stringify({ assigned: ['closed'], closed: ['assigned'] })
+    await page.submitType()
+    await settle()
+    expect(page.typeDialog.error).toContain('必须保留内置状态 "open"')
+    expect(page.typeDialog.errorFields).toEqual(['states'])
+    expect(inputs.states.focus).toHaveBeenCalledTimes(1)
+    expect(inputs.transitions.focus).not.toHaveBeenCalled()
+    expect(page.typeDialog.visible).toBe(true)
+  })
+  it('只删 states 里的 open：transitions 端点悬空同报，焦点落第一个出错输入 transitions', async () => {
+    const { page } = fixture()
+    page.openTypeEdit(type)
+    page.graphMode.value = 'json'
+    const inputs = stubJsonInputs(page)
+    // 现实单边编辑：只改 statesText，transitions 仍引用 open → mapper 镜像报 transitions.from 悬空
+    page.typeForm.statesText = JSON.stringify(['assigned', 'closed'])
+    await page.submitType()
+    await settle()
+    expect(page.typeDialog.error).toContain('transitions.from "open" 不在 states 中')
+    expect(page.typeDialog.error).toContain('必须保留内置状态 "open"')
+    expect(page.typeDialog.errorFields).toEqual(['transitions', 'states'])
+    expect(inputs.transitions.focus).toHaveBeenCalledTimes(1)
+    expect(inputs.states.focus).not.toHaveBeenCalled()
+  })
+  it('transitions JSON 非法：定位 transitions 输入而非 states', async () => {
+    const { page } = fixture()
+    page.openTypeEdit(type)
+    page.graphMode.value = 'json'
+    const inputs = stubJsonInputs(page)
+    page.typeForm.transitionsText = 'not-json'
+    await page.submitType()
+    await settle()
+    expect(page.typeDialog.error).toContain('须为合法 JSON')
+    expect(page.typeDialog.errorFields).toEqual(['transitions'])
+    expect(inputs.transitions.focus).toHaveBeenCalledTimes(1)
+    expect(inputs.states.focus).not.toHaveBeenCalled()
+  })
+})
+
+// ①画布新增业务状态未回写 JSON 时隐式关闭丢状态——脏检查须
+// 覆盖画布结构（基线=打开时加载结果），无效画布同样是改动且不被校验抹掉，视图平移/初始化
+// 不算改动；②模板改名隐式关闭先留/弃，显式取消与保存成功仍直关。
+type FlowSerializeResult =
+  | { ok: true; states: string[]; transitions: Record<string, string[]> }
+  | { ok: false; errors: { code: string; message: string }[] }
+const baseGraph: FlowSerializeResult = {
+  ok: true,
+  states: ['open', 'assigned', 'closed'],
+  transitions: { open: ['assigned', 'closed'], assigned: ['closed'], closed: ['open'] },
+}
+const grownGraph: FlowSerializeResult = {
+  ok: true,
+  states: ['open', 'assigned', 'closed', 'state_1'],
+  transitions: { open: ['assigned', 'closed'], assigned: ['closed'], closed: ['open'], state_1: [] },
+}
+const invalidGraph: FlowSerializeResult = { ok: false, errors: [{ code: 'x', message: '空状态名' }] }
+
+function stubFlow(page: any) {
+  const flow = { load: vi.fn(async () => {}), serialize: vi.fn((): FlowSerializeResult => baseGraph) }
+  page.flowRef.value = flow
+  return flow
+}
+
+describe('画布草稿脏检查与模板隐式关闭守卫', () => {
+  it('画布新增业务状态未回写文本时隐式关闭先留/弃；无效画布同属改动', async () => {
+    const { page, confirm } = fixture()
+    const flow = stubFlow(page)
+    page.openTypeEdit(type)
+    await settle()
+    expect(flow.load, '打开时应已把基线载入画布').toHaveBeenCalledTimes(1)
+    flow.serialize.mockReturnValueOnce(grownGraph)
+    const done = vi.fn()
+    await page.guardTypeClose(done)
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(done).toHaveBeenCalledTimes(1)
+    flow.serialize.mockReturnValueOnce(grownGraph)
+    const doneStay = vi.fn()
+    confirm.mockRejectedValueOnce('cancel')
+    await page.guardTypeClose(doneStay)
+    expect(doneStay).not.toHaveBeenCalled()
+    flow.serialize.mockReturnValueOnce(invalidGraph)
+    const doneInvalid = vi.fn()
+    await page.guardTypeClose(doneInvalid)
+    expect(confirm, '无效画布（编辑中断的非法图）同样先留/弃').toHaveBeenCalledTimes(3)
+    expect(doneInvalid).toHaveBeenCalledTimes(1)
+  })
+  it('画布无结构变化（初始化/平移）与 JSON 模式挂起画布都不误报', async () => {
+    const { page, confirm } = fixture()
+    stubFlow(page)
+    page.openTypeEdit(type)
+    await settle()
+    const done = vi.fn()
+    await page.guardTypeClose(done)
+    expect(done).toHaveBeenCalledTimes(1)
+    expect(confirm).not.toHaveBeenCalled()
+    page.graphMode.value = 'json'
+    const doneJson = vi.fn()
+    await page.guardTypeClose(doneJson)
+    expect(doneJson).toHaveBeenCalledTimes(1)
+    expect(confirm).not.toHaveBeenCalled()
+  })
+  it('画布改动后切回 JSON 再切回画布，脏检查不被重置', async () => {
+    const { page, confirm } = fixture()
+    const flow = stubFlow(page)
+    page.openTypeEdit(type)
+    await settle()
+    page.graphMode.value = 'json'
+    await page.onGraphModeChange('json')
+    await settle()
+    flow.serialize.mockReturnValueOnce(grownGraph)
+    // 真实单选行为：v-model 先切值，@change 后到——模拟两步
+    page.graphMode.value = 'canvas'
+    await page.onGraphModeChange('canvas')
+    await settle()
+    const done = vi.fn()
+    await page.guardTypeClose(done)
+    expect(confirm, '模式往返后仍能发现画布改动').toHaveBeenCalledTimes(1)
+    expect(done).toHaveBeenCalledTimes(1)
+  })
+  it('模板改名后隐式关闭先留/弃；无改动与保存成功直关（原语义）', async () => {
+    const { page, confirm } = fixture()
+    page.openTplEdit(template)
+    const doneClean = vi.fn()
+    await page.guardTplClose(doneClean)
+    expect(doneClean).toHaveBeenCalledTimes(1)
+    expect(confirm).not.toHaveBeenCalled()
+    page.tplForm.name = '模板改名草稿'
+    const done = vi.fn()
+    await page.guardTplClose(done)
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('尚未保存'), '未保存的模板草稿',
+      expect.objectContaining({ confirmButtonText: '舍弃修改', cancelButtonText: '继续编辑', autofocus: false }),
+    )
+    expect(done).toHaveBeenCalledTimes(1)
+    const doneStay = vi.fn()
+    confirm.mockRejectedValueOnce('cancel')
+    await page.guardTplClose(doneStay)
+    expect(doneStay).not.toHaveBeenCalled()
+    page.openTplEdit(template)
+    page.tplForm.name = '模板改名草稿'
+    await page.submitTpl()
+    expect(page.tplDialog.visible).toBe(false)
+  })
+})
