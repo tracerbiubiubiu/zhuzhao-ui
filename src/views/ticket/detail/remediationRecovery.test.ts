@@ -4,6 +4,7 @@ import { deferred, preparePage, renderPage, setupPage, settle } from '@/test/sfc
 import { normalizeTicketDefinition } from '@/api/ticket/instanceActions'
 import { createTransitionSubmission } from './transitionSubmission'
 import { useRenderedRichtext } from './useRenderedRichtext'
+import { PRIORITY_LABELS, priorityLabel } from '../priority'
 import source from './index.vue?raw'
 
 vi.mock('@vea/request', () => ({ default: {} }))
@@ -52,12 +53,13 @@ function fixture() {
     '@/views/risk/items/RemediationDialog.vue': { name: 'RemediationDialog' },
     '@/views/risk/items/RemediationCommandDialog.vue': { name: 'RemediationCommandDialog' },
     './transitionSubmission': { createTransitionSubmission }, './useRenderedRichtext': { useRenderedRichtext },
+    '../priority': { PRIORITY_LABELS, priorityLabel }, '@vueuse/core': { useMediaQuery: () => ref(false) },
     './relationSession': { createRelationSession: () => ({ state: {}, reset() {} }) },
     '@tanstack/vue-query': {
       useQuery: (options: { queryKey: MaybeRef<readonly unknown[]> }) => {
         const name = String(unref(options.queryKey)[1])
         const query = { data: ref(name === 'detail' ? detail() : name === 'risk-workflow' ? context()
-          : name === 'transitions' ? { actions: [action()], fields: [] } : undefined),
+          : name === 'transitions' ? { actions: [action()], fields: [], capabilities: { transfer: false, withdraw: false, assign: true, unassign: true } } : undefined),
         isSuccess: ref(true), isError: ref(false), error: ref(null), isLoading: ref(false), isFetching: ref(false),
         refetch: vi.fn(), options }
         query.refetch.mockImplementation(async () => ({ data: query.data.value, isSuccess: true, error: null }))
@@ -277,6 +279,8 @@ it('风险读取失效后已打开的普通分派和确认回调不能发出写�
   f.queries['risk-workflow'].data.value = { ...f.context(), status: 'closed' }
   expect(f.page.activeRiskWorkflow.value).toBe(false)
   child(f, 'RemediationDialog').props.onReadDenied({ ticket_id: '42', status: 403 })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(f.page.assignVisible.value, '风险生命周期接管后须收起分派框，不再发选人请求').toBe(false)
   await f.page.submitAssign()
   confirmation.resolve(undefined)
   await Promise.all([cancelAssignment, deletion])

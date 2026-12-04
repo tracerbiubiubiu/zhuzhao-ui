@@ -20,6 +20,7 @@ import {
 } from 'element-plus'
 import type { FormInstance } from 'element-plus'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
+import { useMediaQuery } from '@vueuse/core'
 import {
   addTicketCCApi, assignTicketApi, closeTicketApi, createTicketCommentApi, createTicketNoteApi,
   createTicketRelationApi, deleteTicketApi, getTicketApi, getTicketCommentsApi,
@@ -41,6 +42,7 @@ import { createRelationSession } from './relationSession'
 import { useRenderedRichtext } from './useRenderedRichtext'
 import TransitionActionDialog from './TransitionActionDialog.vue'
 import { createTransitionSubmission } from './transitionSubmission'
+import { PRIORITY_LABELS, priorityLabel } from '../priority'
 import RemediationDialog from '@/views/risk/items/RemediationDialog.vue'
 import RemediationCommandDialog from '@/views/risk/items/RemediationCommandDialog.vue'
 
@@ -50,6 +52,8 @@ defineOptions({ name: 'TicketDetail' })
 const props = defineProps<{ ticketId: string }>()
 const router = useRouter()
 const queryClient = useQueryClient()
+// ≥1024px 桌面：摘要入右侧上下文侧栏，纵向单列可读；窄屏维持原 3 列布局
+const wideDetail = useMediaQuery('(min-width: 1024px)')
 const userStore = useUserStoreWithOut()
 
 // 列表与详情返回切片：只沿「经过确认的应用内工单列表历史」返回（vue-router 历史里
@@ -281,7 +285,7 @@ const typeFieldsQuery = useQuery({
 })
 
 const actionsQuery = useQuery({
-  queryKey: computed(() => ['ticket', 'transitions', ticketId.value, ticket.value?.status, ticketDefinition.value] as const),
+  queryKey: computed(() => ['ticket', 'transitions', ticketId.value, ticket.value?.status, ticketDefinition.value, riskActor, riskSession] as const),
   queryFn: ({ queryKey }) => {
     if (hideRiskTicketActions.value) throw new Error('读取资格已变化，请在原会话受权核查')
     if (!queryKey[4]) throw new Error('请先刷新工单详情')
@@ -721,21 +725,94 @@ async function submitEdit() {
 }
 
 // ─── 分派（ticket:assign——open↔assigned 自动推状态）───
+// 资格来自 actions 的可选布尔（Core 按当前会话/主体/单据修订计算）：
+// 显式 true 才可进入；显式 false 隐藏入口且绝不发选人请求；缺字段/旧协议/在途/失败=未知，
+// 具分派按钮授权的读者可见「暂无法确认分派资格」提示并可刷新，不借按钮码/状态/搜索放行。
+type AssignEntryState = 'yes' | 'no' | 'unknown'
+function assignmentEntryCapability(clear: boolean): AssignEntryState {
+  // 后台刷新期间旧成功缓存不作现行资格（m688：刷新待定停用）；失败态同按未知
+  if (!ticketReadScope.value || !actionsQuery.isSuccess.value || actionsQuery.isFetching.value) return 'unknown'
+  const caps = actionsQuery.data.value?.capabilities
+  const flag = clear ? caps?.unassign : caps?.assign
+  return typeof flag === 'boolean' ? (flag ? 'yes' : 'no') : 'unknown'
+}
+const assignEntry = computed<AssignEntryState>(() => assignmentEntryCapability(false))
+const unassignEntry = computed<AssignEntryState>(() => assignmentEntryCapability(true))
+const showAssignEntry = computed(() => !isClosed.value && !activeRiskWorkflow.value
+  && userStore.hasPermission('ticket:assign') && assignEntry.value !== 'no')
+const showUnassignEntry = computed(() => !isClosed.value && !activeRiskWorkflow.value
+  && !!ticket.value?.assigned_to && userStore.hasPermission('ticket:assign') && unassignEntry.value !== 'no')
+const assignmentPendingHint = computed(() => (showAssignEntry.value && assignEntry.value === 'unknown')
+  || (showUnassignEntry.value && unassignEntry.value === 'unknown'))
+
 const assignVisible = ref(false)
 const assignLoading = ref(false)
 const assignError = ref('')
 const assignForm = reactive({ userId: '', escalationSupervisor: '' })
 
+// 弹框发起范围（复用 handling 的 { id, revision } 模式并绑定身份/代次）——防同权限 A/B 单复用旧框
+const assignDialog = ref<AssignmentScope | null>(null)
+
+interface AssignmentScope { source: string; actor: string; session: number; revision: string }
+
+/** 同主体/会话（原单定向返回也要先满足；跨主体/会话不触发任何新身份查询） */
+function assignmentIdentityValid(scope: AssignmentScope): boolean {
+  return String(userStore.profile?.id ?? '') === scope.actor && getSessionGeneration() === scope.session
+}
+
+/** 原操作上下文仍有效：同单 + 同主体/会话 + 同修订 + 普通生命周期仍在 */
+function assignmentScopeValid(scope: AssignmentScope): boolean {
+  if (!canUseOrdinaryLifecycle.value || ticketId.value !== scope.source) return false
+  const def = ticketDefinition.value
+  return assignmentIdentityValid(scope) && (def?.resolution === 'exact' ? def.revision : '') === scope.revision
+}
+
+function assignDialogCurrent() {
+  const opened = assignDialog.value
+  return !!opened && assignmentScopeValid(opened)
+}
+
 function openAssign() {
-  if (!canUseOrdinaryLifecycle.value) return
+  // 迟到回包/撤权/换单后不再开框：仅当前上下文的显式 true 可进入
+  if (!canUseOrdinaryLifecycle.value || assignEntry.value !== 'yes') return
+  const def = ticketDefinition.value
+  if (!def || def.resolution !== 'exact') return
+  assignDialog.value = { source: ticketId.value, actor: String(userStore.profile?.id ?? ''),
+    session: getSessionGeneration(), revision: def.revision }
   assignForm.userId = ''
   assignForm.escalationSupervisor = ''
   assignError.value = ''
   assignVisible.value = true
 }
+// 收敛：普通生命周期关闭（含风险生命周期接管）、资格判定为 no、或发起范围漂移
+// （换单/换主体/修订推进）即收起旧框——确定失格与范围漂移才收，刷新中的暂时未知
+// 不收（保留框内错误与输入，等新 GET 落定）
+// 收敛（逐源、同步）：普通生命周期关闭（含风险接管）、判定 no、发起范围漂移（换单/
+// 主体/修订推进）都即时收起旧框；刷新中的暂时 unknown 不收（保留框内错误与输入，
+// 等新 GET 落定后由资格重算决定）。收敛为幂等轻操作，同步调度不引入写路径。
+function collapseAssignDialogIfStale() {
+  if (assignVisible.value && (!canUseOrdinaryLifecycle.value || assignEntry.value === 'no' || !assignDialogCurrent())) {
+    assignVisible.value = false
+    assignDialog.value = null
+  }
+}
+watch(assignEntry, collapseAssignDialogIfStale, { flush: 'sync' })
+watch(canUseOrdinaryLifecycle, collapseAssignDialogIfStale, { flush: 'sync' })
+watch(ticketId, collapseAssignDialogIfStale, { flush: 'sync' })
+watch(() => userStore.profile?.id, collapseAssignDialogIfStale, { flush: 'sync' })
+watch(() => ticketDefinition.value?.resolution === 'exact' ? ticketDefinition.value.revision : '', collapseAssignDialogIfStale, { flush: 'sync' })
+// 手动关闭即弃框：发起范围随之作废，在途回包按漂移静默丢弃，不派生旧框错误
+watch(assignVisible, (visible) => { if (!visible) assignDialog.value = null }, { flush: 'sync' })
 
 async function submitAssign() {
-  if (!canUseOrdinaryLifecycle.value) return
+  if (!canUseOrdinaryLifecycle.value || assignLoading.value) return
+  // 提交前双核：现势资格（刷新中按未知）与弹框发起范围（同修订/会话/主体/单）
+  const opened = assignDialog.value
+  if (assignEntry.value !== 'yes' || !assignDialogCurrent() || !opened) {
+    assignError.value = '分派资格已变化，请刷新后重试'
+    void actionsQuery.refetch()
+    return
+  }
   const uid = assignForm.userId.trim()
   if (!/^\d+$/.test(uid)) {
     assignError.value = '请填写数字用户 ID'
@@ -744,12 +821,25 @@ async function submitAssign() {
   assignLoading.value = true
   assignError.value = ''
   try {
-    await assignTicketApi(ticketId.value, uid, assignForm.escalationSupervisor.trim() || undefined)
-    ElMessage.success('已分派')
-    assignVisible.value = false
-    await refreshAll()
+    await assignTicketApi(opened.source, uid, assignForm.escalationSupervisor.trim() || undefined)
+    // 迟到写结果：仅当弹框仍是发起实例且范围未漂移才反馈并关框刷新；否则静默，
+    // 只对原对象失效缓存（原语义留本对象），不关当前新框、不覆盖其他对象/会话
+    if (assignDialog.value === opened && assignDialogCurrent() && assignEntry.value === 'yes') {
+      ElMessage.success('已分派')
+      assignVisible.value = false
+      assignDialog.value = null
+    }
+    // 仅在原主体/会话内对原单定向失效缓存；跨主体/会话不触发任何新身份查询
+    if (assignmentIdentityValid(opened)) void refreshAll(opened.source)
   } catch (err: unknown) {
-    assignError.value = backendMessage(err)
+    // 范围内的拒绝/失败：错误留框并刷新资格（不得继续使用旧允许直至新 GET 同范围成功）；
+    // 范围已漂移的迟到拒绝：写未发生，静默丢弃，不触碰新框与其他对象
+    // 手动关闭即弃框（assignDialog 已随 assignVisible 清空）——迟到拒绝静默丢弃，
+    // 不向旧框或新框派生错误；范围内的拒绝错误留框并刷新资格
+    if (assignDialog.value === opened && assignDialogCurrent()) {
+      assignError.value = backendMessage(err)
+      void actionsQuery.refetch()
+    }
   } finally {
     assignLoading.value = false
   }
@@ -757,19 +847,33 @@ async function submitAssign() {
 
 async function unassign() {
   if (!canUseOrdinaryLifecycle.value) return
+  if (unassignEntry.value !== 'yes') {
+    ElMessage.error('取消分派资格已变化，请刷新后重试')
+    void actionsQuery.refetch()
+    return
+  }
   const source = ticketId.value
+  const def = ticketDefinition.value
+  const scope: AssignmentScope = { source, actor: String(userStore.profile?.id ?? ''),
+    session: getSessionGeneration(), revision: def?.resolution === 'exact' ? def.revision : '' }
   try {
     await ElMessageBox.confirm('取消分派后工单将回到「待处理」，确认？', '取消分派', { type: 'warning' })
   } catch {
     return
   }
-  if (!canUseOrdinaryLifecycle.value || ticketId.value !== source) return
+  // 确认放行后再核：同单、同会话/主体、同修订、资格仍为显式 yes——零写返回
+  if (!assignmentScopeValid(scope) || unassignEntry.value !== 'yes') return
   try {
     await assignTicketApi(source, null)
-    ElMessage.success('已取消分派')
-    await refreshAll()
+    // 回包核上下文：toast 仅在原操作上下文仍有效时；刷新始终定向原单，
+    // 且仅在原主体/会话内进行（跨主体/会话不触发任何新身份查询）
+    if (assignmentScopeValid(scope) && unassignEntry.value === 'yes') ElMessage.success('已取消分派')
+    if (assignmentIdentityValid(scope)) void refreshAll(source)
   } catch (err: unknown) {
-    ElMessage.error(backendMessage(err))
+    if (assignmentScopeValid(scope) && unassignEntry.value === 'yes') {
+      ElMessage.error(backendMessage(err))
+      void actionsQuery.refetch()
+    }
   }
 }
 
@@ -901,339 +1005,349 @@ function onRelationInput(event: Event) {
       <el-button size="small" :loading="ticketQuery.isFetching.value" @click="ticketQuery.refetch()">重试读取</el-button>
     </el-alert>
     <div v-if="ticket" class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-    <el-card shadow="never" class="mb-4">
-      <template #header>
-        <div class="flex items-center gap-3 flex-wrap">
-          <span class="font-semibold">#{{ ticketId }} {{ ticket?.title ?? '…' }}</span>
-          <el-tag v-if="ticket" size="small">{{ STATUS_LABEL[ticket.status] ?? ticket.status }}</el-tag>
-          <div class="flex-1" />
-          <el-button link size="small" @click="returnFromDetail">返回</el-button>
-        </div>
-      </template>
-      <el-descriptions :column="3" border>
-        <el-descriptions-item label="类型">{{ typeLabel }}</el-descriptions-item>
-        <el-descriptions-item v-if="ticketDefinition && 'reference' in ticketDefinition && ticketDefinition.reference" label="规则版本">
-          {{ ticketDefinition.reference.definition_version }}
-        </el-descriptions-item>
-        <el-descriptions-item label="优先级">{{ ticket?.priority ?? '—' }}</el-descriptions-item>
-        <el-descriptions-item label="SLA 截止">
-          <span :class="ticket?.sla_due_at && !isClosed ? 'text-[var(--el-color-danger)]' : ''">
-            {{ formatTime(ticket?.sla_due_at) }}
+    <div class="detail-cols">
+      <aside class="detail-side">
+      <el-card shadow="never" class="mb-4">
+        <template #header>
+          <div class="flex items-center gap-3 flex-wrap">
+            <span class="detail-title font-semibold">#{{ ticketId }} {{ ticket?.title ?? '…' }}</span>
+            <el-tag v-if="ticket" size="small">{{ STATUS_LABEL[ticket.status] ?? ticket.status }}</el-tag>
+            <div class="flex-1" />
+            <el-button link size="small" @click="returnFromDetail">返回</el-button>
+          </div>
+        </template>
+        <el-descriptions :column="wideDetail ? 1 : 3" border>
+          <el-descriptions-item label="类型">{{ typeLabel }}</el-descriptions-item>
+          <el-descriptions-item v-if="ticketDefinition && 'reference' in ticketDefinition && ticketDefinition.reference" label="规则版本">
+            {{ ticketDefinition.reference.definition_version }}
+          </el-descriptions-item>
+          <el-descriptions-item label="优先级">{{ priorityLabel(ticket?.priority) }}</el-descriptions-item>
+          <el-descriptions-item label="SLA 截止">
+            <span :class="ticket?.sla_due_at && !isClosed ? 'text-[var(--el-color-danger)]' : ''">
+              {{ formatTime(ticket?.sla_due_at) }}
+            </span>
+          </el-descriptions-item>
+          <el-descriptions-item label="创建时间">{{ formatTime(ticket?.created_at) }}</el-descriptions-item>
+          <el-descriptions-item label="更新时间">{{ formatTime(ticket?.updated_at) }}</el-descriptions-item>
+          <el-descriptions-item label="创建人">
+            <UserNameText :name="ticket?.created_by_name" :no="ticket?.created_by_no" :fallback="ticket?.created_by" />
+          </el-descriptions-item>
+          <el-descriptions-item label="处理人">
+            <UserNameText :name="ticket?.assignee_name" :no="ticket?.assignee_no" :fallback="ticket?.assigned_to ?? '未分派'" />
+          </el-descriptions-item>
+        </el-descriptions>
+
+        <el-alert
+          v-if="ticketDefinition?.resolution === 'degraded'" title="只能查看，原流程规则缺失"
+          type="warning" show-icon :closable="false" class="mt-4"
+        />
+        <el-alert
+          v-if="actionsQuery.isError.value && canWriteTicket"
+          :title="apiReadError(actionsQuery.error.value, '可用动作加载失败，请刷新工单', '当前工单不可用')"
+          type="error" show-icon :closable="false" class="mt-4"
+        >
+          <el-button size="small" :loading="transitionRefreshing" @click="refreshTransitionState">刷新工单</el-button>
+        </el-alert>
+        <el-alert v-if="transitionNotice" :title="transitionNotice" class="mt-4" type="warning" show-icon @close="transitionNotice = ''" />
+        <el-alert
+          v-if="transition.state.message && (!actionDialog || !canWriteTicket)" :title="transition.state.message"
+          type="error" show-icon :closable="false" class="mt-4"
+        >
+          <el-button v-if="transition.state.phase === 'unknown'" size="small" :loading="transition.state.busy" :disabled="!canWriteTicket" @click="submitTransition()">原操作重试</el-button>
+          <el-button v-if="transition.state.phase === 'refresh'" size="small" :loading="transitionRefreshing" @click="refreshTransitionState">刷新工单</el-button>
+        </el-alert>
+        <el-alert v-if="handlingHidden && handlingDialog && ticketReadScope && userStore.hasPermission('ticket:read')"
+          title="原操作结果待确认" type="warning" :closable="false">
+          <el-button size="small" @click="handlingHidden = false">查看原操作</el-button>
+        </el-alert>
+        <el-alert v-if="handlingNotice" :title="handlingNotice" class="mt-4" type="info" show-icon @close="handlingNotice = ''" />
+        <div v-if="canWriteTicket" class="mt-4 flex gap-2 flex-wrap">
+          <template v-for="(label, kind) in handlingLabels" :key="kind">
+            <el-button v-if="permittedHandling(kind)" :disabled="!canUseOtherWrites" :data-testid="`btn-${kind}`"
+              @click="openHandling(kind)">{{ label }}</el-button>
+          </template>
+          <template v-if="!isClosed && !activeRiskWorkflow">
+          <el-button
+            v-for="action in availableActions"
+            :key="action.id"
+            type="primary"
+            plain
+            size="small"
+            :loading="transition.state.busy && selectedAction?.id === action.id"
+            :disabled="!canUseOtherWrites"
+            :data-testid="`btn-transition-${action.to}`"
+            @click="openTransition(action)"
+          >{{ action.title }}</el-button>
+          </template>
+          <el-button v-if="!isClosed && userStore.hasPermission('ticket:update')" :disabled="!canUseOtherWrites" @click="openEdit">编辑</el-button>
+          <el-button v-if="showAssignEntry"
+            :disabled="!canUseOtherWrites || assignEntry !== 'yes'" type="primary" @click="openAssign">分派</el-button>
+          <el-button v-if="showUnassignEntry"
+            :disabled="!canUseOtherWrites || unassignEntry !== 'yes'" @click="unassign">取消分派</el-button>
+          <span v-if="assignmentPendingHint" class="text-xs text-gray-400">
+            暂无法确认分派资格
+            <el-link type="primary" class="!align-baseline" @click="refreshTransitionState">刷新</el-link>
           </span>
-        </el-descriptions-item>
-        <el-descriptions-item label="创建时间">{{ formatTime(ticket?.created_at) }}</el-descriptions-item>
-        <el-descriptions-item label="更新时间">{{ formatTime(ticket?.updated_at) }}</el-descriptions-item>
-        <el-descriptions-item label="创建人">
-          <UserNameText :name="ticket?.created_by_name" :no="ticket?.created_by_no" :fallback="ticket?.created_by" />
-        </el-descriptions-item>
-        <el-descriptions-item label="处理人">
-          <UserNameText :name="ticket?.assignee_name" :no="ticket?.assignee_no" :fallback="ticket?.assigned_to ?? '未分派'" />
-        </el-descriptions-item>
-      </el-descriptions>
+          <el-button v-if="!isClosed && !activeRiskWorkflow && canUseLegacyClose && userStore.hasPermission('ticket:close')"
+            type="warning" @click="openClose">关闭</el-button>
+          <el-button v-if="!activeRiskWorkflow && userStore.hasPermission('ticket:delete')"
+            :disabled="!canUseOtherWrites" type="danger" plain @click="onDelete">删除</el-button>
+        </div>
+        <div v-if="riskWorkflowContext && canInspectRiskWorkflow" class="mt-4">
+          <el-button data-testid="open-risk-remediation" @click="riskWorkflowVisible = true">逐资产办理与复测</el-button>
+          <el-button v-if="canReopenRiskCommand || Object.values(riskCommandPermissions).some(Boolean)" data-testid="open-risk-workflow-commands"
+            @click="riskCommandsVisible = true">分派、接单与风险接受</el-button>
+        </div>
+        <el-alert v-if="riskWorkflowNotice" :title="riskWorkflowNotice" type="warning" :closable="false" class="mt-2" />
+      </el-card>
+      </aside>
+      <div class="detail-main">
 
+
+      <section v-if="taskRuns.length" aria-labelledby="ticket-task-results-heading" data-testid="ticket-task-results">
+        <el-card shadow="hover" class="mb-4">
+          <template #header>
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <h2 id="ticket-task-results-heading" class="m-0 text-base font-semibold">任务结果</h2>
+              <el-button size="small" :loading="ticketQuery.isFetching.value" data-testid="ticket-task-results-refresh"
+                @click="ticketQuery.refetch()">刷新任务结果</el-button>
+            </div>
+          </template>
+          <ul class="m-0 list-none p-0" aria-live="polite" :aria-busy="ticketQuery.isFetching.value">
+            <li v-for="run in taskRuns" :key="run.operation_id" class="border-0 border-b border-solid border-[var(--el-border-color-lighter)] py-3 last:border-b-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <h3 class="m-0 text-sm font-semibold">{{ taskActionLabels.get(run.action) ?? '工单任务' }}</h3>
+                <el-tag size="small" :type="run.status === 'succeeded' ? 'success' : run.status === 'failed_no_effect' ? 'danger' : 'info'">
+                  {{ run.reason === 'document_outcome_unconfirmed' ? '结果待核实' : taskStatusLabels.get(run.status) ?? '状态待核实' }}
+                </el-tag>
+              </div>
+              <template v-if="run.status === 'succeeded' && run.result">
+                <p v-if="'report_profile' in run.result" class="my-2 text-sm">
+                  已提交证据字段 {{ run.result.submitted_field_count }} 项，{{ run.result.has_comment ? '已附说明' : '未附说明' }}
+                </p>
+                <p v-else class="my-2 text-sm">
+                  清单数据版本 {{ run.result.document_revision }}{{ run.result.noop ? '，数据已是目标值' : '' }}
+                </p>
+              </template>
+              <p v-if="run.reason" class="my-2 text-sm">{{ taskReasonLabels.get(run.reason) ?? '原因暂不可用' }}</p>
+              <dl class="mt-2 mb-0 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--el-text-color-secondary)]">
+                <div><dt class="inline">来源节点 </dt><dd class="m-0 inline">{{ STATUS_LABEL[run.node] ?? run.node }}</dd></div>
+                <div><dt class="inline">原工单版本 </dt><dd class="m-0 inline">{{ run.ticket_revision }}</dd></div>
+                <div><dt class="inline">创建时间 </dt><dd class="m-0 inline">{{ formatTime(run.created_at) }}</dd></div>
+                <div v-if="run.completed_at"><dt class="inline">完成时间 </dt><dd class="m-0 inline">{{ formatTime(run.completed_at) }}</dd></div>
+                <div class="min-w-0 break-all"><dt class="inline">操作号 </dt><dd class="m-0 inline">{{ run.operation_id }}</dd></div>
+                <div class="min-w-0 break-all"><dt class="inline">任务号 </dt><dd class="m-0 inline">{{ run.task_id }}</dd></div>
+              </dl>
+            </li>
+          </ul>
+        </el-card>
+      </section>
+
+      <el-card shadow="hover" class="mb-4">
+        <template #header><span class="font-semibold">描述</span></template>
+        <pre class="ticket-description whitespace-pre-wrap text-sm" data-testid="ticket-description">{{ ticket?.description || '（无描述）' }}</pre>
+      </el-card>
+
+      <!-- B1-5 自定义字段回显（01 号 §3.5——"填了看不见"痛点收口件） -->
       <el-alert
-        v-if="ticketDefinition?.resolution === 'degraded'" title="只能查看，原流程规则缺失"
-        type="warning" show-icon :closable="false" class="mt-4"
-      />
-      <el-alert
-        v-if="actionsQuery.isError.value && canWriteTicket"
-        :title="apiReadError(actionsQuery.error.value, '可用动作加载失败，请刷新工单', '当前工单不可用')"
-        type="error" show-icon :closable="false" class="mt-4"
+        v-if="ticketDefinition?.resolution === 'legacy' && typeFieldsQuery.isError.value"
+        :title="apiReadError(typeFieldsQuery.error.value, '工单字段加载失败，请重试')"
+        type="error" show-icon :closable="false" class="mb-4"
       >
-        <el-button size="small" :loading="transitionRefreshing" @click="refreshTransitionState">刷新工单</el-button>
+        <el-button size="small" @click="typeFieldsQuery.refetch()">重试读取</el-button>
       </el-alert>
-      <el-alert v-if="transitionNotice" :title="transitionNotice" class="mt-4" type="warning" show-icon @close="transitionNotice = ''" />
-      <el-alert
-        v-if="transition.state.message && (!actionDialog || !canWriteTicket)" :title="transition.state.message"
-        type="error" show-icon :closable="false" class="mt-4"
-      >
-        <el-button v-if="transition.state.phase === 'unknown'" size="small" :loading="transition.state.busy" :disabled="!canWriteTicket" @click="submitTransition()">原操作重试</el-button>
-        <el-button v-if="transition.state.phase === 'refresh'" size="small" :loading="transitionRefreshing" @click="refreshTransitionState">刷新工单</el-button>
-      </el-alert>
-      <el-alert v-if="handlingHidden && handlingDialog && ticketReadScope && userStore.hasPermission('ticket:read')"
-        title="原操作结果待确认" type="warning" :closable="false">
-        <el-button size="small" @click="handlingHidden = false">查看原操作</el-button>
-      </el-alert>
-      <el-alert v-if="handlingNotice" :title="handlingNotice" class="mt-4" type="info" show-icon @close="handlingNotice = ''" />
-      <div v-if="canWriteTicket" class="mt-4 flex gap-2 flex-wrap">
-        <template v-for="(label, kind) in handlingLabels" :key="kind">
-          <el-button v-if="permittedHandling(kind)" :disabled="!canUseOtherWrites" :data-testid="`btn-${kind}`"
-            @click="openHandling(kind)">{{ label }}</el-button>
+      <el-card v-if="customFields.length" shadow="hover" class="mb-4">
+        <template #header><span class="font-semibold">自定义字段</span></template>
+        <template v-for="(message, code) in dictErrors" :key="code">
+          <el-alert v-if="message" :title="message" type="error" :closable="false"><el-button size="small" @click="loadDictionary(code)">重试字段选项</el-button></el-alert>
         </template>
-        <template v-if="!isClosed && !activeRiskWorkflow">
-        <el-button
-          v-for="action in availableActions"
-          :key="action.id"
-          type="primary"
-          plain
-          size="small"
-          :loading="transition.state.busy && selectedAction?.id === action.id"
-          :disabled="!canUseOtherWrites"
-          :data-testid="`btn-transition-${action.to}`"
-          @click="openTransition(action)"
-        >{{ action.title }}</el-button>
+        <el-descriptions :column="2" border size="small">
+          <el-descriptions-item
+            v-for="f in customFields"
+            :key="f.field_key"
+            :label="f.field_label"
+            :span="f.field_type === 'richtext' || f.field_type === 'textarea' ? 2 : 1"
+          >
+            <!-- richtext=服务端渲染 HTML（goldmark+bluemonday 消毒 SSOT——非前端自渲染） -->
+            <!-- eslint-disable-next-line vue/no-v-html -- XSS SSOT：服务端 goldmark+bluemonday 消毒出站 HTML（F-E-1 修复 2026-10-22——不直接注入 MD 源文本） -->
+            <div v-if="f.field_type === 'richtext' && renderedHtml[f.field_key]?.html" class="richtext-view" v-html="renderedHtml[f.field_key]?.html" />
+            <span v-else-if="f.field_type === 'multi_select' && Array.isArray(customValue(f.field_key))">
+              <!-- B1-7 批3（三路F-E-4）：字典项显示 label 而非 code -->
+              <el-tag v-for="v in customValue(f.field_key) as string[]" :key="v" size="small" class="mr-1">{{ labelOf(f, v) }}</el-tag>
+            </span>
+            <span v-else-if="(f.field_type === 'select' || f.field_type === 'radio') && customValue(f.field_key) != null">{{
+              labelOf(f, String(customValue(f.field_key)))
+            }}</span>
+            <!-- B1-6 批3 file 字段闭环（2026-10-30 审计补）：create 端 object_key 数组入
+                 custom_data，详情此前落 String() 裸 key 兜底——渲染代理下载链接（同附件面）。
+                 注：后端建单时会把 file 字段 key 自动绑附件区（file_name 友好名在彼处），
+                 此处链接文本用「附件 N」避免与附件卡重复裸 uuid -->
+            <span v-else-if="f.field_type === 'file' && Array.isArray(customValue(f.field_key)) && (customValue(f.field_key) as string[]).length">
+              <a
+                v-for="(k, i) in customValue(f.field_key) as string[]"
+                :key="k" :href="`/api/v1/files/${k}`" target="_blank" rel="noopener"
+                :title="k" class="mr-2 text-[var(--el-color-primary)] hover:underline"
+              >{{ `附件 ${i + 1}` }}</a>
+            </span>
+            <span v-else>{{ formatCustomValue(f) }}</span>
+          </el-descriptions-item>
+        </el-descriptions>
+      </el-card>
+
+      <!-- B5-3 工单附件区（05 号 §5——列表/上传/删除/下载，代理端点稳定 URL） -->
+      <el-card shadow="hover" class="mb-4">
+        <template #header><span class="font-semibold">附件</span></template>
+        <TicketAttachments ref="attachments" :ticket-id="ticketId" :can-edit="canUseOtherWrites" />
+      </el-card>
+
+      <!-- S10 B10-1 抄送人区（抄送即可见——被抄送人收通知并可见此单；摘他人无权由后端 403 兜底） -->
+      <el-card shadow="hover" class="mb-4" data-testid="ticket-cc-card">
+        <template #header>
+          <div class="flex items-center justify-between flex-wrap gap-2">
+            <span class="font-semibold">抄送（{{ ccRows.length }}）</span>
+            <div v-if="canUseOtherWrites" class="flex items-center gap-2">
+              <el-button size="small" :loading="ccSaving" data-testid="cc-self" @click="addSelfCC">抄送我</el-button>
+              <UserPicker v-model="ccForm.userId" :context="{ purpose: 'cc', ticketId }" :active="active" class="!w-[220px]" />
+              <el-button size="small" type="primary" plain :disabled="!ccForm.userId" :loading="ccSaving" data-testid="cc-add" @click="addCC">添加抄送</el-button>
+            </div>
+          </div>
         </template>
-        <el-button v-if="!isClosed && userStore.hasPermission('ticket:update')" :disabled="!canUseOtherWrites" @click="openEdit">编辑</el-button>
-        <el-button v-if="!isClosed && !activeRiskWorkflow && userStore.hasPermission('ticket:assign')"
-          :disabled="!canUseOtherWrites" type="primary" @click="openAssign">分派</el-button>
-        <el-button v-if="!isClosed && !activeRiskWorkflow && ticket.assigned_to && userStore.hasPermission('ticket:assign')"
-          :disabled="!canUseOtherWrites" @click="unassign">取消分派</el-button>
-        <el-button v-if="!isClosed && !activeRiskWorkflow && canUseLegacyClose && userStore.hasPermission('ticket:close')"
-          type="warning" @click="openClose">关闭</el-button>
-        <el-button v-if="!activeRiskWorkflow && userStore.hasPermission('ticket:delete')"
-          :disabled="!canUseOtherWrites" type="danger" plain @click="onDelete">删除</el-button>
-      </div>
-      <div v-if="riskWorkflowContext && canInspectRiskWorkflow" class="mt-4">
-        <el-button data-testid="open-risk-remediation" @click="riskWorkflowVisible = true">逐资产办理与复测</el-button>
-        <el-button v-if="canReopenRiskCommand || Object.values(riskCommandPermissions).some(Boolean)" data-testid="open-risk-workflow-commands"
-          @click="riskCommandsVisible = true">分派、接单与风险接受</el-button>
-      </div>
-      <el-alert v-if="riskWorkflowNotice" :title="riskWorkflowNotice" type="warning" :closable="false" class="mt-2" />
-    </el-card>
+        <div v-if="ccRows.length" class="flex flex-wrap gap-2">
+          <el-tag
+            v-for="cc in ccRows"
+            :key="cc.user_id"
+            :closable="canUseOtherWrites"
+            :data-testid="`cc-row-${cc.user_id}`"
+            @close="removeCC(cc)"
+          >{{ ccLabel(cc) }}</el-tag>
+        </div>
+        <el-alert v-if="ccQuery.isError.value" :title="apiReadError(ccQuery.error.value, '抄送列表加载失败，请重试')" type="error" show-icon :closable="false">
+          <el-button size="small" @click="ccQuery.refetch()">重试读取</el-button>
+        </el-alert>
+        <span v-else-if="ccQuery.isSuccess.value && !ccRows.length" class="text-xs text-gray-400">暂无抄送人</span>
+      </el-card>
 
+      <!-- S10 B10-2 标签（默认共享——挂载人留痕；摘他人挂的由后端 update 权兜底） -->
+      <el-card shadow="hover" class="mb-4" data-testid="ticket-tags-card">
+        <template #header>
+          <div class="flex items-center justify-between flex-wrap gap-2">
+            <span class="font-semibold">标签</span>
+            <div v-if="canUseOtherWrites" class="flex items-center gap-2">
+              <el-input
+                v-model="tagInput" placeholder="输入标签回车添加" maxlength="50" class="!w-[200px]"
+                data-testid="tag-input" @keyup.enter="addTag"
+              />
+              <el-button size="small" type="primary" plain :disabled="!tagInput.trim()" :loading="tagSaving" @click="addTag">添加</el-button>
+            </div>
+          </div>
+        </template>
+        <div v-if="tagRows.length" class="flex flex-wrap gap-2">
+          <el-tag
+            v-for="row in tagRows"
+            :key="row.tag"
+            :closable="canUseOtherWrites"
+            :data-testid="`tag-${row.tag}`"
+            @close="removeTag(row)"
+          >{{ row.tag }}</el-tag>
+        </div>
+        <el-alert v-if="tagsQuery.isError.value" :title="apiReadError(tagsQuery.error.value, '标签加载失败，请重试')" type="error" show-icon :closable="false">
+          <el-button size="small" @click="tagsQuery.refetch()">重试读取</el-button>
+        </el-alert>
+        <span v-else-if="tagsQuery.isSuccess.value && !tagRows.length" class="text-xs text-gray-400">暂无标签</span>
+      </el-card>
 
-    <section v-if="taskRuns.length" aria-labelledby="ticket-task-results-heading" data-testid="ticket-task-results">
+      <!-- 评论/备注（S10 分层：is_internal 标内部备注；可见性由服务端过滤） -->
       <el-card shadow="hover" class="mb-4">
         <template #header>
-          <div class="flex items-center justify-between gap-2 flex-wrap">
-            <h2 id="ticket-task-results-heading" class="m-0 text-base font-semibold">任务结果</h2>
-            <el-button size="small" :loading="ticketQuery.isFetching.value" data-testid="ticket-task-results-refresh"
-              @click="ticketQuery.refetch()">刷新任务结果</el-button>
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">评论与备注</span>
+            <span v-if="commentsQuery.isSuccess.value" class="text-xs text-gray-400">
+              共 {{ commentsQuery.data.value?.length ?? 0 }} 条（全部加载——接口无分页{{ (commentsQuery.data.value?.length ?? 0) >= COMMENT_DISPLAY_LIMIT ? '，超长历史请联系管理员' : '' }}）
+            </span>
           </div>
         </template>
-        <ul class="m-0 list-none p-0" aria-live="polite" :aria-busy="ticketQuery.isFetching.value">
-          <li v-for="run in taskRuns" :key="run.operation_id" class="border-0 border-b border-solid border-[var(--el-border-color-lighter)] py-3 last:border-b-0">
-            <div class="flex items-center gap-2 flex-wrap">
-              <h3 class="m-0 text-sm font-semibold">{{ taskActionLabels.get(run.action) ?? '工单任务' }}</h3>
-              <el-tag size="small" :type="run.status === 'succeeded' ? 'success' : run.status === 'failed_no_effect' ? 'danger' : 'info'">
-                {{ run.reason === 'document_outcome_unconfirmed' ? '结果待核实' : taskStatusLabels.get(run.status) ?? '状态待核实' }}
-              </el-tag>
+
+        <div class="space-y-3 mb-4">
+          <div v-for="c in commentsQuery.data.value ?? []" :key="c.id" class="border rounded p-3">
+            <div class="flex items-center gap-2 mb-1">
+              <UserNameText class="text-xs" :name="c.created_by_name" :no="c.created_by_no" :fallback="`用户 #${c.user_id}`" />
+              <el-tag v-if="c.is_internal" size="small" type="warning">内部备注</el-tag>
+              <span class="text-xs text-gray-400">{{ formatTime(c.created_at) }}</span>
             </div>
-            <template v-if="run.status === 'succeeded' && run.result">
-              <p v-if="'report_profile' in run.result" class="my-2 text-sm">
-                已提交证据字段 {{ run.result.submitted_field_count }} 项，{{ run.result.has_comment ? '已附说明' : '未附说明' }}
-              </p>
-              <p v-else class="my-2 text-sm">
-                清单数据版本 {{ run.result.document_revision }}{{ run.result.noop ? '，数据已是目标值' : '' }}
-              </p>
-            </template>
-            <p v-if="run.reason" class="my-2 text-sm">{{ taskReasonLabels.get(run.reason) ?? '原因暂不可用' }}</p>
-            <dl class="mt-2 mb-0 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--el-text-color-secondary)]">
-              <div><dt class="inline">来源节点 </dt><dd class="m-0 inline">{{ STATUS_LABEL[run.node] ?? run.node }}</dd></div>
-              <div><dt class="inline">原工单版本 </dt><dd class="m-0 inline">{{ run.ticket_revision }}</dd></div>
-              <div><dt class="inline">创建时间 </dt><dd class="m-0 inline">{{ formatTime(run.created_at) }}</dd></div>
-              <div v-if="run.completed_at"><dt class="inline">完成时间 </dt><dd class="m-0 inline">{{ formatTime(run.completed_at) }}</dd></div>
-              <div class="min-w-0 break-all"><dt class="inline">操作号 </dt><dd class="m-0 inline">{{ run.operation_id }}</dd></div>
-              <div class="min-w-0 break-all"><dt class="inline">任务号 </dt><dd class="m-0 inline">{{ run.task_id }}</dd></div>
-            </dl>
-          </li>
-        </ul>
+            <div class="text-sm whitespace-pre-wrap">{{ c.content }}</div>
+          </div>
+          <el-alert v-if="commentsQuery.isError.value" :title="apiReadError(commentsQuery.error.value, '评论与备注加载失败，请重试')" type="error" show-icon :closable="false">
+            <el-button size="small" @click="commentsQuery.refetch()">重试读取</el-button>
+          </el-alert>
+          <el-empty v-else-if="commentsQuery.isSuccess.value && !commentsQuery.data.value?.length" description="暂无评论" :image-size="60" />
+        </div>
+
+        <div v-if="canUseOtherWrites && userStore.hasAny('ticket:comment', 'ticket:note')" class="border-t pt-3">
+          <el-input
+            v-model="composer.content" type="textarea" :rows="2"
+            :placeholder="composer.internal ? '内部备注内容（仅创建人/处理人/admin 可见）' : '公开评论内容'"
+          />
+          <div class="mt-2 flex items-center gap-3">
+            <el-checkbox v-permission="'ticket:note'" v-model="composer.internal">内部备注</el-checkbox>
+            <el-button type="primary" size="small" :loading="composerLoading" @click="submitComposer">
+              {{ composer.internal ? '发表备注' : '发表评论' }}
+            </el-button>
+            <span v-if="composerError" class="text-xs text-[var(--el-color-danger)]">{{ composerError }}</span>
+          </div>
+        </div>
       </el-card>
-    </section>
 
-    <el-card shadow="hover" class="mb-4">
-      <template #header><span class="font-semibold">描述</span></template>
-      <pre class="ticket-description whitespace-pre-wrap text-sm" data-testid="ticket-description">{{ ticket?.description || '（无描述）' }}</pre>
-    </el-card>
-
-    <!-- B1-5 自定义字段回显（01 号 §3.5——"填了看不见"痛点收口件） -->
-    <el-alert
-      v-if="ticketDefinition?.resolution === 'legacy' && typeFieldsQuery.isError.value"
-      :title="apiReadError(typeFieldsQuery.error.value, '工单字段加载失败，请重试')"
-      type="error" show-icon :closable="false" class="mb-4"
-    >
-      <el-button size="small" @click="typeFieldsQuery.refetch()">重试读取</el-button>
-    </el-alert>
-    <el-card v-if="customFields.length" shadow="hover" class="mb-4">
-      <template #header><span class="font-semibold">自定义字段</span></template>
-      <template v-for="(message, code) in dictErrors" :key="code">
-        <el-alert v-if="message" :title="message" type="error" :closable="false"><el-button size="small" @click="loadDictionary(code)">重试字段选项</el-button></el-alert>
-      </template>
-      <el-descriptions :column="2" border size="small">
-        <el-descriptions-item
-          v-for="f in customFields"
-          :key="f.field_key"
-          :label="f.field_label"
-          :span="f.field_type === 'richtext' || f.field_type === 'textarea' ? 2 : 1"
-        >
-          <!-- richtext=服务端渲染 HTML（goldmark+bluemonday 消毒 SSOT——非前端自渲染） -->
-          <!-- eslint-disable-next-line vue/no-v-html -- XSS SSOT：服务端 goldmark+bluemonday 消毒出站 HTML（F-E-1 修复 2026-10-22——不直接注入 MD 源文本） -->
-          <div v-if="f.field_type === 'richtext' && renderedHtml[f.field_key]?.html" class="richtext-view" v-html="renderedHtml[f.field_key]?.html" />
-          <span v-else-if="f.field_type === 'multi_select' && Array.isArray(customValue(f.field_key))">
-            <!-- B1-7 批3（三路F-E-4）：字典项显示 label 而非 code -->
-            <el-tag v-for="v in customValue(f.field_key) as string[]" :key="v" size="small" class="mr-1">{{ labelOf(f, v) }}</el-tag>
-          </span>
-          <span v-else-if="(f.field_type === 'select' || f.field_type === 'radio') && customValue(f.field_key) != null">{{
-            labelOf(f, String(customValue(f.field_key)))
-          }}</span>
-          <!-- B1-6 批3 file 字段闭环（2026-10-30 审计补）：create 端 object_key 数组入
-               custom_data，详情此前落 String() 裸 key 兜底——渲染代理下载链接（同附件面）。
-               注：后端建单时会把 file 字段 key 自动绑附件区（file_name 友好名在彼处），
-               此处链接文本用「附件 N」避免与附件卡重复裸 uuid -->
-          <span v-else-if="f.field_type === 'file' && Array.isArray(customValue(f.field_key)) && (customValue(f.field_key) as string[]).length">
-            <a
-              v-for="(k, i) in customValue(f.field_key) as string[]"
-              :key="k" :href="`/api/v1/files/${k}`" target="_blank" rel="noopener"
-              :title="k" class="mr-2 text-[var(--el-color-primary)] hover:underline"
-            >{{ `附件 ${i + 1}` }}</a>
-          </span>
-          <span v-else>{{ formatCustomValue(f) }}</span>
-        </el-descriptions-item>
-      </el-descriptions>
-    </el-card>
-
-    <!-- B5-3 工单附件区（05 号 §5——列表/上传/删除/下载，代理端点稳定 URL） -->
-    <el-card shadow="hover" class="mb-4">
-      <template #header><span class="font-semibold">附件</span></template>
-      <TicketAttachments ref="attachments" :ticket-id="ticketId" :can-edit="canUseOtherWrites" />
-    </el-card>
-
-    <!-- S10 B10-1 抄送人区（抄送即可见——被抄送人收通知并可见此单；摘他人无权由后端 403 兜底） -->
-    <el-card shadow="hover" class="mb-4" data-testid="ticket-cc-card">
-      <template #header>
-        <div class="flex items-center justify-between flex-wrap gap-2">
-          <span class="font-semibold">抄送（{{ ccRows.length }}）</span>
-          <div v-if="canUseOtherWrites" class="flex items-center gap-2">
-            <el-button size="small" :loading="ccSaving" data-testid="cc-self" @click="addSelfCC">抄送我</el-button>
-            <UserPicker v-model="ccForm.userId" :context="{ purpose: 'cc', ticketId }" :active="active" class="!w-[220px]" />
-            <el-button size="small" type="primary" plain :disabled="!ccForm.userId" :loading="ccSaving" data-testid="cc-add" @click="addCC">添加抄送</el-button>
+      <!-- 关联工单（正反向渲染；判重 409/自关联 400 内联） -->
+      <el-card shadow="hover">
+        <template #header><span class="font-semibold">关联工单</span></template>
+        <div class="space-y-2 mb-4">
+          <div v-for="r in relationsQuery.data.value ?? []" :key="r.id" class="flex items-center gap-2 text-sm">
+            <el-tag size="small" type="info">{{ r.relation_type || 'related' }}</el-tag>
+            <template v-if="r.source_ticket_id === ticketId">
+              <span>关联 → <el-link type="primary" class="!align-baseline" @click="goTicket(r.target_ticket_id)">#{{ r.target_ticket_id }}</el-link></span>
+            </template>
+            <template v-else>
+              <span>被关联 ← <el-link type="primary" class="!align-baseline" @click="goTicket(r.source_ticket_id)">#{{ r.source_ticket_id }}</el-link></span>
+            </template>
           </div>
-        </div>
-      </template>
-      <div v-if="ccRows.length" class="flex flex-wrap gap-2">
-        <el-tag
-          v-for="cc in ccRows"
-          :key="cc.user_id"
-          :closable="canUseOtherWrites"
-          :data-testid="`cc-row-${cc.user_id}`"
-          @close="removeCC(cc)"
-        >{{ ccLabel(cc) }}</el-tag>
-      </div>
-      <el-alert v-if="ccQuery.isError.value" :title="apiReadError(ccQuery.error.value, '抄送列表加载失败，请重试')" type="error" show-icon :closable="false">
-        <el-button size="small" @click="ccQuery.refetch()">重试读取</el-button>
-      </el-alert>
-      <span v-else-if="ccQuery.isSuccess.value && !ccRows.length" class="text-xs text-gray-400">暂无抄送人</span>
-    </el-card>
-
-    <!-- S10 B10-2 标签（默认共享——挂载人留痕；摘他人挂的由后端 update 权兜底） -->
-    <el-card shadow="hover" class="mb-4" data-testid="ticket-tags-card">
-      <template #header>
-        <div class="flex items-center justify-between flex-wrap gap-2">
-          <span class="font-semibold">标签</span>
-          <div v-if="canUseOtherWrites" class="flex items-center gap-2">
-            <el-input
-              v-model="tagInput" placeholder="输入标签回车添加" maxlength="50" class="!w-[200px]"
-              data-testid="tag-input" @keyup.enter="addTag"
-            />
-            <el-button size="small" type="primary" plain :disabled="!tagInput.trim()" :loading="tagSaving" @click="addTag">添加</el-button>
+          <div v-if="relationsQuery.isError.value" class="flex gap-2 items-center">
+            <el-alert :title="apiReadError(relationsQuery.error.value, '关联列表加载失败，请重试', '当前工单不可用')" type="error" show-icon :closable="false" />
+            <el-button size="small" @click="relationsQuery.refetch()">重试读取</el-button>
           </div>
+          <el-empty v-else-if="relationsQuery.isSuccess.value && !relationsQuery.data.value?.length" description="暂无关联" :image-size="60" />
         </div>
-      </template>
-      <div v-if="tagRows.length" class="flex flex-wrap gap-2">
-        <el-tag
-          v-for="row in tagRows"
-          :key="row.tag"
-          :closable="canUseOtherWrites"
-          :data-testid="`tag-${row.tag}`"
-          @close="removeTag(row)"
-        >{{ row.tag }}</el-tag>
-      </div>
-      <el-alert v-if="tagsQuery.isError.value" :title="apiReadError(tagsQuery.error.value, '标签加载失败，请重试')" type="error" show-icon :closable="false">
-        <el-button size="small" @click="tagsQuery.refetch()">重试读取</el-button>
-      </el-alert>
-      <span v-else-if="tagsQuery.isSuccess.value && !tagRows.length" class="text-xs text-gray-400">暂无标签</span>
-    </el-card>
 
-    <!-- 评论/备注（S10 分层：is_internal 标内部备注；可见性由服务端过滤） -->
-    <el-card shadow="hover" class="mb-4">
-      <template #header>
-        <div class="flex items-center justify-between">
-          <span class="font-semibold">评论与备注</span>
-          <span v-if="commentsQuery.isSuccess.value" class="text-xs text-gray-400">
-            共 {{ commentsQuery.data.value?.length ?? 0 }} 条（全部加载——接口无分页{{ (commentsQuery.data.value?.length ?? 0) >= COMMENT_DISPLAY_LIMIT ? '，超长历史请联系管理员' : '' }}）
-          </span>
-        </div>
-      </template>
-
-      <div class="space-y-3 mb-4">
-        <div v-for="c in commentsQuery.data.value ?? []" :key="c.id" class="border rounded p-3">
-          <div class="flex items-center gap-2 mb-1">
-            <UserNameText class="text-xs" :name="c.created_by_name" :no="c.created_by_no" :fallback="`用户 #${c.user_id}`" />
-            <el-tag v-if="c.is_internal" size="small" type="warning">内部备注</el-tag>
-            <span class="text-xs text-gray-400">{{ formatTime(c.created_at) }}</span>
+        <div v-if="canUseOtherWrites && userStore.hasPermission('ticket:relation')" class="border-t pt-3">
+          <div class="flex items-center gap-2" @input="onRelationInput" @compositionend="onRelationInput">
+            <!-- 候选由服务端按当前关联资格返回；提交仍会重新校验双端授权。 -->
+            <el-select
+              :model-value="relation.target" filterable remote clearable :disabled="relation.saving"
+              :debounce="0" @update:model-value="relationSession.choose"
+              :remote-method="relationSession.search" :loading="relation.searching" @clear="relationSession.clear"
+              :no-match-text="relation.searchError || '无符合条件的工单'"
+              :no-data-text="relation.searchError || (relation.searched ? '无符合条件的工单' : '输入标题或工单号')"
+              placeholder="搜索标题或工单号" class="!w-[340px]"
+            >
+              <el-option v-for="o in relation.options" :key="o.id" :value="o.id" :label="`#${o.id} ${o.title}`">
+                <span class="flex items-center gap-2">
+                  <span>{{ `#${o.id} ${o.title}` }}</span>
+                  <el-tag size="small" type="info">{{ STATUS_LABEL[o.status] ?? o.status }}</el-tag>
+                  <!-- 查看详情：新标签打开不丢已填关联态；@click.stop 防触发选中/收起下拉 -->
+                  <el-link type="primary" class="!h-auto ml-auto !align-baseline" @click.stop="openInTab(o.id)">查看</el-link>
+                </span>
+              </el-option>
+            </el-select>
+            <el-button size="small" :loading="relation.saving" :disabled="relation.searching" @click="relationSession.submit">建立关联</el-button>
           </div>
-          <div class="text-sm whitespace-pre-wrap">{{ c.content }}</div>
+          <div v-if="relation.searchError" class="mt-2 flex gap-2 items-center">
+            <el-alert :title="relation.searchError" type="error" show-icon :closable="false" />
+            <el-button size="small" @click="relationSession.retry">重试搜索</el-button>
+          </div>
+          <el-alert v-if="relation.saveError" :title="relation.saveError" type="error" show-icon class="mt-2" :closable="false" />
         </div>
-        <el-alert v-if="commentsQuery.isError.value" :title="apiReadError(commentsQuery.error.value, '评论与备注加载失败，请重试')" type="error" show-icon :closable="false">
-          <el-button size="small" @click="commentsQuery.refetch()">重试读取</el-button>
-        </el-alert>
-        <el-empty v-else-if="commentsQuery.isSuccess.value && !commentsQuery.data.value?.length" description="暂无评论" :image-size="60" />
+      </el-card>
       </div>
-
-      <div v-if="canUseOtherWrites && userStore.hasAny('ticket:comment', 'ticket:note')" class="border-t pt-3">
-        <el-input
-          v-model="composer.content" type="textarea" :rows="2"
-          :placeholder="composer.internal ? '内部备注内容（仅创建人/处理人/admin 可见）' : '公开评论内容'"
-        />
-        <div class="mt-2 flex items-center gap-3">
-          <el-checkbox v-permission="'ticket:note'" v-model="composer.internal">内部备注</el-checkbox>
-          <el-button type="primary" size="small" :loading="composerLoading" @click="submitComposer">
-            {{ composer.internal ? '发表备注' : '发表评论' }}
-          </el-button>
-          <span v-if="composerError" class="text-xs text-[var(--el-color-danger)]">{{ composerError }}</span>
-        </div>
-      </div>
-    </el-card>
-
-    <!-- 关联工单（正反向渲染；判重 409/自关联 400 内联） -->
-    <el-card shadow="hover">
-      <template #header><span class="font-semibold">关联工单</span></template>
-      <div class="space-y-2 mb-4">
-        <div v-for="r in relationsQuery.data.value ?? []" :key="r.id" class="flex items-center gap-2 text-sm">
-          <el-tag size="small" type="info">{{ r.relation_type || 'related' }}</el-tag>
-          <template v-if="r.source_ticket_id === ticketId">
-            <span>关联 → <el-link type="primary" class="!align-baseline" @click="goTicket(r.target_ticket_id)">#{{ r.target_ticket_id }}</el-link></span>
-          </template>
-          <template v-else>
-            <span>被关联 ← <el-link type="primary" class="!align-baseline" @click="goTicket(r.source_ticket_id)">#{{ r.source_ticket_id }}</el-link></span>
-          </template>
-        </div>
-        <div v-if="relationsQuery.isError.value" class="flex gap-2 items-center">
-          <el-alert :title="apiReadError(relationsQuery.error.value, '关联列表加载失败，请重试', '当前工单不可用')" type="error" show-icon :closable="false" />
-          <el-button size="small" @click="relationsQuery.refetch()">重试读取</el-button>
-        </div>
-        <el-empty v-else-if="relationsQuery.isSuccess.value && !relationsQuery.data.value?.length" description="暂无关联" :image-size="60" />
-      </div>
-
-      <div v-if="canUseOtherWrites && userStore.hasPermission('ticket:relation')" class="border-t pt-3">
-        <div class="flex items-center gap-2" @input="onRelationInput" @compositionend="onRelationInput">
-          <!-- 候选由服务端按当前关联资格返回；提交仍会重新校验双端授权。 -->
-          <el-select
-            :model-value="relation.target" filterable remote clearable :disabled="relation.saving"
-            :debounce="0" @update:model-value="relationSession.choose"
-            :remote-method="relationSession.search" :loading="relation.searching" @clear="relationSession.clear"
-            :no-match-text="relation.searchError || '无符合条件的工单'"
-            :no-data-text="relation.searchError || (relation.searched ? '无符合条件的工单' : '输入标题或工单号')"
-            placeholder="搜索标题或工单号" class="!w-[340px]"
-          >
-            <el-option v-for="o in relation.options" :key="o.id" :value="o.id" :label="`#${o.id} ${o.title}`">
-              <span class="flex items-center gap-2">
-                <span>{{ `#${o.id} ${o.title}` }}</span>
-                <el-tag size="small" type="info">{{ STATUS_LABEL[o.status] ?? o.status }}</el-tag>
-                <!-- 查看详情：新标签打开不丢已填关联态；@click.stop 防触发选中/收起下拉 -->
-                <el-link type="primary" class="!h-auto ml-auto !align-baseline" @click.stop="openInTab(o.id)">查看</el-link>
-              </span>
-            </el-option>
-          </el-select>
-          <el-button size="small" :loading="relation.saving" :disabled="relation.searching" @click="relationSession.submit">建立关联</el-button>
-        </div>
-        <div v-if="relation.searchError" class="mt-2 flex gap-2 items-center">
-          <el-alert :title="relation.searchError" type="error" show-icon :closable="false" />
-          <el-button size="small" @click="relationSession.retry">重试搜索</el-button>
-        </div>
-        <el-alert v-if="relation.saveError" :title="relation.saveError" type="error" show-icon class="mt-2" :closable="false" />
-      </div>
-    </el-card>
+    </div>
 
     <!-- 编辑对话框 -->
     </div>
@@ -1311,10 +1425,7 @@ function onRelationInput(event: Event) {
         </el-form-item>
         <el-form-item label="优先级">
           <el-select v-model="editForm.priority" :disabled="activeRiskWorkflow" class="!w-[140px]">
-            <el-option label="紧急" :value="1" />
-            <el-option label="高" :value="2" />
-            <el-option label="中" :value="3" />
-            <el-option label="低" :value="4" />
+            <el-option v-for="(label, val) in PRIORITY_LABELS.slice(1)" :key="val" :label="label" :value="val + 1" />
           </el-select>
         </el-form-item>
         <el-form-item label="描述">
@@ -1360,6 +1471,18 @@ function onRelationInput(event: Event) {
 </template>
 
 <style scoped>
+/* 头部标题含连续长编号时不可断行会横向溢出裁尾——anywhere 参与 min-content
+   计算，配 min-width:0 让 flex 标题按可用宽换行，窄视口末段直接可读，无需滚动或聚焦。 */
+.detail-title { min-width: 0; overflow-wrap: anywhere; }
+/* 桌面 ≥1024px：右侧上下文侧栏（标题/状态/摘要/动作）粘性可见，左侧主内容
+   （任务结果/正文/字段/附件/抄送/标签/讨论/关联）照原序可扫读；侧宽 300–380px
+   限内浮动（frontend-redesign §侧栏：不得一律固定值）。窄屏两包裹层为普通块，
+   内容顺序与既有 DOM 逐项一致，键盘序不变。 */
+@media (min-width: 1024px) {
+  .detail-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 380px); gap: 16px; align-items: start; }
+  .detail-main { grid-column: 1; grid-row: 1; min-width: 0; }
+  .detail-side { grid-column: 2; grid-row: 1; position: sticky; top: 0; }
+}
 .ticket-description { overflow-wrap: anywhere; }
 .richtext-view :deep(img) { max-width: 100%; border-radius: 4px; }
 .richtext-view :deep(code) { background: var(--el-fill-color-light); padding: 1px 4px; border-radius: 2px; font-size: 0.9em; }
