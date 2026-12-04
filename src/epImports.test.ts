@@ -119,6 +119,7 @@ describe('手动 el-table 挂接 useTableFit（列宽兜底防漏网，docs/desi
     // 豁免：对话框/抽屉内定宽表（容器恒定，无重排需求），须在此显式登记。
     const TABLE_FIT_EXEMPT = new Set([
       join(ROOT, 'views/ticket/type/index.vue'), // 字段编辑器对话框内定宽 860px 表
+      join(ROOT, 'views/ticket/type/ConfigPromotionDialog.vue'), // 导入/导出对话框内定宽 900px 表（上限 32 实体）
       join(ROOT, 'views/ticket/type/edit/index.vue'), // 工作区字段专家表/超时催办表——定宽配置表（同对话框口径）
     ])
     // 去 HTML 注释（文档性提及 <el-table 不算宿主）

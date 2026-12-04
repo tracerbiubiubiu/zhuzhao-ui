@@ -64,7 +64,13 @@ import { validateTicketTypeContract } from '@/components/FlowGraphDesigner/contr
 import { stuckStates } from '@/components/FlowGraphDesigner/lint'
 import { DEFAULT_STATES, DEFAULT_TRANSITIONS, type Adjacency } from '@/components/FlowGraphDesigner/types'
 import { buildTransitionMeta, splitTransitionMeta, type MetaDraft } from './transitionMeta'
+import {
+  applyTicketPromotionApi, configPromotionImportPermission, configPromotionManagePermission,
+  exportTicketPromotionApi, planTicketPromotionApi, reviewTicketPromotionApi,
+} from '@/api/ticket/configPromotion'
 import { createDefinitionPublication } from './definitionPublication'
+import { createConfigPromotion } from './configPromotion'
+import ConfigPromotionDialog from './ConfigPromotionDialog.vue'
 import { attachTabBoundary, claimDialogFocus, currentFocusOwner, holdFocusBelongs, holdFocusWhileBusy, trapContainerOf } from './publishFocus'
 
 // keep-alive 契约：name=动态路由名（菜单 code ticket_type_manage）
@@ -168,6 +174,43 @@ const publication = createDefinitionPublication({
 const publicationState = publication.state
 onDeactivated(publication.close)
 onBeforeUnmount(publication.close)
+
+const promotion = createConfigPromotion({
+  canImport: () => hasPerm(configPromotionImportPermission),
+  canManage: () => hasPerm(configPromotionManagePermission),
+  generation: getSessionGeneration,
+  newKey: newTicketOperationKey,
+  exportBundle: exportTicketPromotionApi,
+  planPromotion: planTicketPromotionApi,
+  applyPromotion: applyTicketPromotionApi,
+  reviewPromotion: reviewTicketPromotionApi,
+  onApplied: () => {
+    void queryClient.invalidateQueries({ queryKey: ['ticket', 'types'] })
+    void queryClient.invalidateQueries({ queryKey: ['ticket', 'templates'] })
+  },
+})
+onDeactivated(() => promotion.close(true))
+onBeforeUnmount(() => promotion.close(true))
+
+async function locateTypeFromPromotion(code: string) {
+  if (!hasPerm(configPromotionManagePermission)) return
+  try {
+    const freshTypes = await queryClient.fetchQuery({
+      queryKey: ['ticket', 'types'],
+      queryFn: listTicketTypesApi,
+      staleTime: 0,
+    })
+    const freshRow = (freshTypes as TicketTypeFullRow[]).find(item => item.code === code)
+    if (!freshRow) {
+      ElMessage.warning('未找到该工单类型，请刷新列表后重试')
+      return
+    }
+    promotion.close(true)
+    openTypeEdit(freshRow)
+  } catch {
+    ElMessage.error('刷新工单类型列表失败，请稍后重试')
+  }
+}
 
 // ─── 发布弹框异步焦点衔接（回包后按钮被禁用/随视图替换，焦点落 BODY → Tab 漏进背景导航）───
 // Tab 循环与 Esc 还焦原行「发布规则」仍由 el-dialog 内置 focus-trap 负责；这里分两段：
@@ -895,6 +938,7 @@ useTableFit(tplTable, () => pagedTplRows.value)
             </el-select>
             <span class="text-xs text-gray-400">筛选即时生效</span>
             <el-button v-permission="'ticket:type:manage'" type="primary" @click="openTypeCreate">新建类型</el-button>
+            <el-button data-testid="tt-open-promotion" @click="promotion.open()">配置导入/导出</el-button>
           </div>
           <div class="min-h-0 flex-initial">
           <el-table ref="ttTable" v-loading="typesQuery.isLoading.value" :data="pagedTypeRows" row-key="id" stripe height="100%">
@@ -1232,5 +1276,11 @@ useTableFit(tplTable, () => pagedTplRows.value)
         <el-button type="primary" :loading="tplDialog.loading" @click="submitTpl">保存</el-button>
       </template>
     </el-dialog>
+    <ConfigPromotionDialog
+      :promotion="promotion"
+      :types="(typesQuery.data.value ?? []) as TicketTypeManagementRow[]"
+      :templates="(templatesQuery.data.value ?? []) as TicketTemplateRow[]"
+      @locate-type="locateTypeFromPromotion"
+    />
   </div>
 </template>

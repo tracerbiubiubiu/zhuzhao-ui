@@ -10,7 +10,9 @@ import * as schema from '@/components/FormDesigner/schemaAdapter'
 import * as fieldTypes from '@/components/FormDesigner/types'
 import * as meta from './transitionMeta'
 import * as publication from './definitionPublication'
+import * as promotion from './configPromotion'
 import * as publishFocus from './publishFocus'
+import { configPromotionImportPermission, configPromotionManagePermission } from '@/api/ticket/configPromotion'
 import { definitionPublicationPermission, readDraftRevision, readPublicationBaseline } from '@/api/ticket/definitionPublication'
 import { settle } from '@/test/sfcHarness'
 import source from './index.vue?raw'
@@ -49,6 +51,11 @@ function fixture() {
     '@/common/auth': { usePermission: () => ({ hasPerm: () => true }) },
     '@/common/auth/tokenStorage': { getSessionGeneration: () => 1 },
     '@/api/ticket/definitionPublication': publicationApi, './definitionPublication': publication,
+    '@/api/ticket/configPromotion': {
+      configPromotionImportPermission, configPromotionManagePermission,
+      exportTicketPromotionApi: vi.fn(), planTicketPromotionApi: vi.fn(), applyTicketPromotionApi: vi.fn(), reviewTicketPromotionApi: vi.fn(),
+    },
+    './configPromotion': promotion, './ConfigPromotionDialog.vue': {},
     './publishFocus': publishFocus,
     '@/api/ticket/operationKey': { newTicketOperationKey: () => 'operation-1' },
     '@/api/ticket': api, '@/api/system/org': { getOrgTreeApi: vi.fn(async () => []) },

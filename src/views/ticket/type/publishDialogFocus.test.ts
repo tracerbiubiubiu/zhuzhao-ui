@@ -14,6 +14,8 @@ import * as schema from '@/components/FormDesigner/schemaAdapter'
 import * as fieldTypes from '@/components/FormDesigner/types'
 import { definitionPublicationPermission, readDraftRevision, readPublicationBaseline } from '@/api/ticket/definitionPublication'
 import * as definitionPublication from './definitionPublication'
+import * as configPromotion from './configPromotion'
+import { configPromotionImportPermission, configPromotionManagePermission } from '@/api/ticket/configPromotion'
 import * as meta from './transitionMeta'
 import * as publishFocusReal from './publishFocus'
 import source from './index.vue?raw'
@@ -81,6 +83,11 @@ function publishFixture(opts?: { controlledTicks?: boolean }) {
     '@/common/auth': { usePermission: () => ({ hasPerm: () => true }) },
     '@/common/auth/tokenStorage': { getSessionGeneration: () => 1 },
     '@/api/ticket/definitionPublication': publicationApi, './definitionPublication': definitionPublication,
+    '@/api/ticket/configPromotion': {
+      configPromotionImportPermission, configPromotionManagePermission,
+      exportTicketPromotionApi: vi.fn(), planTicketPromotionApi: vi.fn(), applyTicketPromotionApi: vi.fn(), reviewTicketPromotionApi: vi.fn(),
+    },
+    './configPromotion': configPromotion, './ConfigPromotionDialog.vue': {},
     '@/api/ticket/operationKey': { newTicketOperationKey: () => 'operation-1' },
     '@/api/ticket': api, '@/api/system/org': { getOrgTreeApi: vi.fn(async () => []) },
     '@/components/FormDesigner/index.vue': {}, '@/components/FlowGraphDesigner/index.vue': {},
