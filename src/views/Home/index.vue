@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onMounted, onUnmounted, ref, watch, type Ref } from 'vue'
+import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch, type Ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { ElAlert, ElButton, ElCard, ElEmpty, ElTable, ElTableColumn, ElTag } from 'element-plus'
 import { useTableFit } from '@vea/hooks'
@@ -11,6 +11,11 @@ import { getBadgesApi, listTicketsApi, type TicketRow, type TicketListQuery } fr
 import { listRunsApi } from '@/api/task'
 import { apiReadError } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/datetime'
+import { PRIORITY_LABELS as priorityLabels } from '../ticket/priority'
+import {
+  claimHomeEntryFocus, currentFocusOwner, installHomeFocusBridge,
+  rememberHomeTrigger, restoreHomeTrigger,
+} from '@/utils/homeViewFocus'
 
 defineOptions({ name: 'home_page' })
 
@@ -28,7 +33,6 @@ const statusLabels: Record<string, string> = {
   open: '待处理', assigned: '已分派', in_progress: '进行中',
   pending_verify: '待验证', closed: '已关闭', rejected: '已驳回',
 }
-const priorityLabels = ['', '紧急', '高', '中', '低']
 const priorityTypes: Array<'primary' | 'success' | 'info' | 'warning' | 'danger'> = ['info', 'danger', 'warning', 'info', 'success']
 
 const statusCards = ['open', 'assigned', 'in_progress', 'closed'].map(status => ({
@@ -147,15 +151,42 @@ watch(
   },
   { flush: 'sync' },
 )
-onMounted(loadHome)
+// ─── 键盘返回路径的焦点衔接（src/utils/homeViewFocus）───
+// 403「返回首页」→ 本页安定后焦点交页首标题（tabindex=-1，带可见 :focus 轮廓）；
+// 「我提交的任务」激活时记录触发控件，浏览器后退回本页安定后还焦原控件。
+// 两处均只在焦点已丢（BODY/空）时接管，不抢用户已主动定位的焦点。
+const homeHeading = ref<HTMLElement | null>(null)
+let focusBridge: { detach: () => void } | null = null
+function settleEntryFocus() {
+  void nextTick(() => {
+    claimHomeEntryFocus(homeHeading.value, currentFocusOwner())
+  })
+}
+function settleTriggerRestore() {
+  void nextTick(() => {
+    restoreHomeTrigger(currentFocusOwner())
+  })
+}
+const rememberMyTasksTrigger = (event: MouseEvent) => {
+  rememberHomeTrigger(event.currentTarget)
+}
+onMounted(() => {
+  focusBridge = installHomeFocusBridge(router)
+  settleEntryFocus()
+  // 返回挂载读取的 Promise——保持 onMounted(loadHome) 的可等待语义（sfcHarness 依赖）
+  return loadHome()
+})
 let activated = false
 onActivated(() => {
   if (activated && userStore.profile) void loadUnread()
   activated = true
+  settleTriggerRestore()
 })
 onUnmounted(() => {
   homeSeq++
   unreadSeq++
+  focusBridge?.detach()
+  focusBridge = null
 })
 
 function observation(reading: Reading<unknown>) {
@@ -168,7 +199,7 @@ function observation(reading: Reading<unknown>) {
     <div class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden" :aria-busy="loading">
       <div class="home-heading">
         <div>
-          <h1>首页</h1>
+          <h1 ref="homeHeading" tabindex="-1">首页</h1>
           <p v-if="userStore.profile">
             {{ userStore.profile.real_name || userStore.profile.username }} · {{ userStore.profile.employee_no }}
           </p>
@@ -177,7 +208,7 @@ function observation(reading: Reading<unknown>) {
           <nav class="home-links" aria-label="个人入口">
             <RouterLink to="/my-org">我的组织</RouterLink>
             <RouterLink to="/messages">消息中心（{{ unread.data ?? '—' }} 未读）</RouterLink>
-            <RouterLink v-if="canReadTasks" :to="{ path: '/tasks', query: { mine: '1' } }">我提交的任务（{{ myTasks.data ?? '—' }}）</RouterLink>
+            <RouterLink v-if="canReadTasks" :to="{ path: '/tasks', query: { mine: '1' } }" @click="rememberMyTasksTrigger">我提交的任务（{{ myTasks.data ?? '—' }}）</RouterLink>
           </nav>
           <p v-if="unread.error" role="status">消息中心 · {{ observation(unread) }}</p>
           <p v-if="canReadTasks && myTasks.error" role="status">我提交的任务 · {{ observation(myTasks) }}</p>
@@ -256,6 +287,13 @@ function observation(reading: Reading<unknown>) {
 .home-heading h1 {
   margin: 0;
   font-size: 20px;
+}
+/* 403 返回后程序化认焦的目标——显式 :focus 轮廓不依赖浏览器 :focus-visible
+   启发式（标题非鼠标可点元素，:focus 无鼠标点击副作用） */
+.home-heading h1:focus {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 .home-heading p {
   margin: 4px 0;

@@ -2,12 +2,14 @@ import { ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import { preparePage, setupPage, httpError, deferred, settle } from '@/test/sfcHarness'
 import homeSource from './Home/index.vue?raw'
+import { PRIORITY_LABELS } from './ticket/priority'
 import orgSource from './MyOrg/index.vue?raw'
 import alSource from './al/data/index.vue?raw'
 import messageSource from './message/center/index.vue?raw'
 import * as roster from './MyOrg/rosterSession'
 import * as cursor from './al/data/cursorPager'
 import { compareInt64Desc } from '@/utils/int64'
+import * as homeViewFocus from '@/utils/homeViewFocus'
 import { checkRoutePermission } from '@/router/routePermission'
 
 // al 数据页 setup 现依赖会话/主体/路由读权信号（task/list readScope 同款）——静态同登录夹具
@@ -21,10 +23,12 @@ const alSessionLibs = {
 [homeSource, orgSource, alSource, messageSource].forEach(preparePage)
 
 const homeDependencies = {
+  '../ticket/priority': { PRIORITY_LABELS },
   '@/api/task': { listRunsApi: async () => ({ total: 0 }) },
   '@/common/auth/tokenStorage': { getSessionGeneration: () => 1 },
   '@/store/modules/user': { useUserStore: () => ({ profile: { id: 'synthetic-user' }, permissions: [] }) },
   '@/api/org/selfService': { getMyOrgsApi: async () => [] },
+  '@/utils/homeViewFocus': homeViewFocus,
 }
 
 const query = () => ({ data: ref<any>(undefined), error: ref<any>(null), isError: ref(false), isLoading: ref(false), refetch: vi.fn() })

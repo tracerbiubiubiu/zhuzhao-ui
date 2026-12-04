@@ -24,6 +24,7 @@ import { ElMessage } from 'element-plus'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import { useDatePresetRange} from '@vea/hooks'
+import { useMediaQuery } from '@vueuse/core'
 import FilterBar from '@/components/FilterBar/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import UserNameText from '@/components/UserNameText/index.vue'
@@ -34,6 +35,7 @@ import { usePermission } from '@/common/auth'
 import { getSessionGeneration, onSessionGenerationChange } from '@/common/auth/tokenStorage'
 import { useUserStore } from '@/store/modules/user'
 import { bulkTagLimit, useBulkTags } from './bulkTags'
+import { PRIORITY_LABELS } from '../priority'
 
 // keep-alive 契约：name=动态路由名（菜单 code ticket_list，组件路径 ticket/list/index）
 defineOptions({ name: 'ticket_list' })
@@ -44,6 +46,12 @@ const { hasPerm, hasRoute } = usePermission()
 const userStore = useUserStore()
 const tableRef = ref<InstanceType<typeof ProTable>>()
 const canReadDetails = computed(() => hasPerm('ticket:read'))
+
+// 窄视口退让填充链（视口 <768 CSS px，含浏览器缩放折算——390 窗口原生 125% 实测
+// 312 CSS px 时筛选/工具条/分页吃满定高，表格区被压到 0~3px，标题行虽持键盘焦点
+// 却不可见不可命中）：本页回到文档流整页滚动、表格自然高；≥768 保持
+// 「页面不动、表格内滚、分页钉底」的 fill 原契约不变
+const isNarrowViewport = useMediaQuery('(max-width: 767.98px)')
 
 // 批量添加标签（第18项）：composable 管选中/串行发送/逐票回执；
 // 权限门沿用本模块路由权限的真实现有表示（hasRoute），不猜行级后端能力
@@ -96,7 +104,9 @@ async function restoreDetailSource(id: string, scrollTop: number) {
   if (scrollContainer) scrollContainer.scrollTop = scrollTop
   const links = (tableRef.value?.$el as HTMLElement | undefined)
     ?.querySelectorAll<HTMLAnchorElement>('[data-ticket-title-id]')
-  Array.from(links ?? []).find(link => link.dataset.ticketTitleId === id)?.focus({ preventScroll: true })
+  // fill 态由内滚容器对位（preventScroll 防跳动）；退让态无内滚，交浏览器把焦点行滚入视口
+  Array.from(links ?? []).find(link => link.dataset.ticketTitleId === id)
+    ?.focus({ preventScroll: !isNarrowViewport.value })
 }
 
 const typesQuery = useQuery({ queryKey: ['ticket', 'types'], queryFn: listTicketTypesApi })
@@ -268,7 +278,6 @@ function fetcher(params: { page: number; page_size: number }) {
 }
 
 const PRIORITY_TYPES = ['info', 'danger', 'warning', 'info', 'success'] as const
-const PRIORITY_LABELS = ['', '紧急', '高', '中', '低']
 
 const STATUS_TAG: Record<string, 'warning' | 'primary' | 'info' | 'success' | 'danger'> = {
   open: 'warning',
@@ -289,10 +298,20 @@ const ticketColumns: ProTableColumn[] = [
   { prop: 'sla_due_at', label: 'SLA 截止', width: 170, slot: 'sla_due_at' },
   { prop: 'created_at', label: '创建时间', width: 170, slot: 'created_at' },
 ]
+// 退让态列收敛（断点与 isNarrowViewport 一致）：仅留标题列——312 CSS px 下九列
+// min-width 总和 1184 远超 ~190 表宽，横向裁剪后标题行只露同前缀 ~24 CSS px
+// （首两字），键盘焦点处无法分辨当页对象；收敛后标题列吃满余宽并换行（wrap），
+// 完整标题可见可命中。选择列保留（窄屏不砍写语义），其余列宽屏不变
+const narrowColumns: ProTableColumn[] = [
+  { prop: 'title', label: '标题', minWidth: 40, wrap: true, slot: 'title' },
+]
 // 选择列仅对具备模块路由权限的用户呈现
-const columns = computed<ProTableColumn[]>(() => canTagTickets.value
-  ? [{ prop: 'selected', label: '选择', width: 64, align: 'center', slot: 'selection' }, ...ticketColumns]
-  : ticketColumns)
+const columns = computed<ProTableColumn[]>(() => {
+  const base = isNarrowViewport.value ? narrowColumns : ticketColumns
+  return canTagTickets.value
+    ? [{ prop: 'selected', label: '选择', width: 64, align: 'center', slot: 'selection' }, ...base]
+    : base
+})
 
 function formatTime(iso?: string): string {
   if (!iso) return '—'
@@ -305,9 +324,9 @@ function typeLabel(code: string): string {
 </script>
 
 <template>
-  <div class="fill-page p-4">
+  <div class="p-4" :class="isNarrowViewport ? '' : 'fill-page'">
     <el-card shadow="never">
-      <ProTable ref="tableRef" :columns="columns" :fetcher="fetcher" :read-scope="readScope" fill>
+      <ProTable ref="tableRef" :columns="columns" :fetcher="fetcher" :read-scope="readScope" :fill="!isNarrowViewport">
         <template #search>
         <FilterBar :visible="5">
 
@@ -386,7 +405,7 @@ function typeLabel(code: string): string {
           <el-checkbox
             :model-value="bulk.selected.value.has(row.id)"
             :disabled="bulk.running.value || (!bulk.selected.value.has(row.id) && bulk.selected.value.size >= bulkTagLimit)"
-            :aria-label="`选择工单 ${row.title}`"
+            :aria-label="`选择工单 ${row.title}（编号 ${row.id}）`"
             @update:model-value="value => bulk.select(row.id, value === true)"
           />
         </template>
@@ -401,6 +420,13 @@ function typeLabel(code: string): string {
             @click="rememberDetailSource($event, row.id)"
           >{{ row.title }}</RouterLink>
           <span v-else>{{ row.title }}</span>
+          <!-- 退让态行内辨识（断点同 isNarrowViewport）：同名工单在勾选/进入前可核对编号与
+               状态——复用宽屏 ID 列原编号与状态列原标签格式；纯文本/标签不进 Tab 链、
+               不做链接、不挤占标题宽度；宽屏不渲染。仅列表权限（无详情入口）同样可见 -->
+          <span v-if="isNarrowViewport" class="ticket-narrow-meta">
+            <span class="ticket-narrow-no">{{ row.id }}</span>
+            <el-tag :type="STATUS_TAG[row.status] ?? 'info'" size="small">{{ STATUS_LABEL[row.status] ?? row.status }}</el-tag>
+          </span>
         </template>
 
         <template #type_code="{ row }">{{ typeLabel(row.type_code) }}</template>
@@ -486,6 +512,19 @@ function typeLabel(code: string): string {
   color: var(--el-color-primary);
   text-decoration: underline;
 }
+/* 退让态行内辨识：换行标题下方「原编号小字 + 原状态标签」，复用宽屏字段格式——
+   元素仅在退让态渲染，不进 Tab 链（纯文本/标签），不影响标题列宽与桌面布局 */
+.ticket-narrow-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.ticket-narrow-no {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+}
 .ticket-bulk-controls {
   display: flex;
   align-items: center;
@@ -508,5 +547,20 @@ function typeLabel(code: string): string {
 }
 .ticket-filter :deep(.el-form-item) {
   margin-right: 16px;
+}
+/* 退让态：312 CSS px 容不下「总数+页长+页码+跳转」单行——允许换行保持各件可达可点；
+   fill 态桌面布局不受影响。标题换行为多行后链接转原子盒（inline-block）：
+   命中测试按整盒计，行间隙/短尾行不漏命中；长 token 断行防横向溢出 */
+@media (max-width: 767.98px) {
+  .pro-table :deep(.el-pagination) {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    justify-content: flex-end;
+  }
+  .ticket-title-link {
+    display: inline-block;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
 }
 </style>

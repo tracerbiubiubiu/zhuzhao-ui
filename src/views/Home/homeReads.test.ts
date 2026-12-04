@@ -2,7 +2,9 @@ import * as elementPlus from 'element-plus'
 import { reactive } from 'vue'
 import { expect, it, vi } from 'vitest'
 import { deferred, httpError, preparePage, setupPage } from '@/test/sfcHarness'
+import * as homeViewFocus from '@/utils/homeViewFocus'
 import source from './index.vue?raw'
+import { PRIORITY_LABELS } from '../ticket/priority'
 
 preparePage(source)
 
@@ -13,6 +15,7 @@ function setup() {
   const getBadgesApi = vi.fn(async () => ({ unread: 3 }))
   const listTicketsApi = vi.fn(async () => ({ list: [], total: 0 }))
   const result = setupPage(source, {
+    '../ticket/priority': { PRIORITY_LABELS },
     'element-plus': elementPlus,
     'vue-router': { useRouter: () => ({ push: vi.fn() }), RouterLink: 'a' },
     '@/common/auth': { usePermission: () => ({ hasRoute: (path: string) => user.permissions.includes(`route:${path}`), hasPerm: (permission: string) => user.permissions.includes(`button:${permission}`) }) },
@@ -21,6 +24,7 @@ function setup() {
     '@/api/org/selfService': { getMyOrgsApi: async () => [] },
     '@/api/task': { listRunsApi },
     '@/api/ticket': { listTicketsApi, getBadgesApi },
+    '@/utils/homeViewFocus': homeViewFocus,
   })
   return { ...result, user, listTicketsApi, listRunsApi, getBadgesApi, changeSession: () => { generation++ } }
 }

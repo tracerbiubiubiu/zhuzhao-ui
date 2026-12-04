@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
 import { preparePage, renderPage, setupPage } from '@/test/sfcHarness'
 import source from './index.vue?raw'
+import { PRIORITY_LABELS } from '../priority'
 import * as bulkTags from './bulkTags'
 
 preparePage(source)
@@ -16,6 +17,7 @@ function setupList(query: Record<string, string> = {}) {
   const route = { path: '/tickets', fullPath: '/tickets', query }
   const router = { options: { history: { state: {} } }, push: vi.fn() }
   const { page, lifecycle } = setupPage(source, {
+    '../priority': { PRIORITY_LABELS },
     '@/api/ticket': { listTicketsApi: list, getTicketStatsApi: stats, exportTicketsApi: xlsx, STATUS_LABEL: {} },
     '@/common/auth': { usePermission: () => ({ hasPerm: (code: string) => code === 'ticket:stats' ? allowStats.value : canRead.value, hasRoute: () => true }) },
     'vue-router': { useRoute: () => route, useRouter: () => router, RouterLink: {} },
@@ -25,7 +27,7 @@ function setupList(query: Record<string, string> = {}) {
     '@/common/auth/tokenStorage': { getSessionGeneration: () => 1, onSessionGenerationChange: () => () => {} },
     '@vea/hooks': { useDatePresetRange: () => ({ preset: ref(''), range: ref([DATES.created_from, DATES.created_to]), apply() {}, reset() {} }), useAutoFilterRun: () => {} },
     '@/components/FilterBar/index.vue': {}, '@/components/ProTable/index.vue': {}, '@/components/UserNameText/index.vue': {},
-    './bulkTags': bulkTags,
+    '@vueuse/core': { useMediaQuery: () => ref(false) }, './bulkTags': bulkTags,
   })
   return { page, lifecycle, list, stats, xlsx, statsQuery, route, router, allowStats, canRead }
 }
