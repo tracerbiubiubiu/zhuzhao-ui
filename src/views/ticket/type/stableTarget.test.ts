@@ -35,6 +35,8 @@ function fixture() {
   const confirm = vi.fn(async () => 'confirm')
   const message = { success: vi.fn(), error: vi.fn(), warning: vi.fn() }
   const invalidateQueries = vi.fn()
+  const fetchQuery = vi.fn(async ({ queryFn }: { queryFn: () => Promise<unknown> }) => queryFn())
+  const queryCalls: Array<{ queryKey: unknown[]; queryFn: () => Promise<unknown> }> = []
   const publicationApi = {
     definitionPublicationPermission, readDraftRevision, readPublicationBaseline,
     listPublicationDraftsApi: vi.fn(), planDefinitionPublicationApi: vi.fn(), publishDefinitionApi: vi.fn(),
@@ -47,7 +49,13 @@ function fixture() {
     },
     '@/utils/int64': { compareInt64Desc: () => 0 },
     'element-plus': { ElMessage: message, ElMessageBox: { confirm } },
-    '@tanstack/vue-query': { useQueryClient: () => ({ invalidateQueries }), useQuery: () => ({ data: vue.ref([]) }) },
+    '@tanstack/vue-query': {
+      useQueryClient: () => ({ invalidateQueries, fetchQuery }),
+      useQuery: (opts: { queryKey: unknown[]; queryFn: () => Promise<unknown> }) => {
+        queryCalls.push(opts)
+        return { data: vue.ref([]) }
+      },
+    },
     '@/common/auth': { usePermission: () => ({ hasPerm: () => true }) },
     '@/common/auth/tokenStorage': { getSessionGeneration: () => 1 },
     '@/api/ticket/definitionPublication': publicationApi, './definitionPublication': publication,
@@ -69,7 +77,7 @@ function fixture() {
   const page = scope.run(() => new Function('require', `${code}\nreturn page.setup({}, { expose() {} })`)((name: string) => libs[name]))
   page.typeFormRef.value = { validate: async () => true }
   page.tplFormRef.value = { validate: async () => true }
-  return { page, api, confirm, message, invalidateQueries, publicationApi }
+  return { page, api, confirm, message, invalidateQueries, fetchQuery, queryCalls, publicationApi }
 }
 const conflict = { response: { status: 409, data: { code: 10006, message: '配置已变化' } } }
 describe('配置稳定目标的产品请求路径', () => {
@@ -431,5 +439,36 @@ describe('画布草稿脏检查与模板隐式关闭守卫', () => {
     page.tplForm.name = '模板改名草稿'
     await page.submitTpl()
     expect(page.tplDialog.visible).toBe(false)
+  })
+})
+
+describe('选项 A：管理页独立查询键与 Step 4 定位停用类型', () => {
+  it('管理页使用 [ticket, types, admin] 传 includeInactive: true；Step 4 定位刚导入停用态类型打开编辑框且不自动上线', async () => {
+    const { page, api, fetchQuery, queryCalls } = fixture()
+    const typesOpt = queryCalls.find(c => Array.isArray(c.queryKey) && c.queryKey[0] === 'ticket' && c.queryKey[1] === 'types')
+    expect(typesOpt?.queryKey).toEqual(['ticket', 'types', 'admin'])
+    await typesOpt?.queryFn()
+    expect(api.listTicketTypesApi).toHaveBeenCalledWith({ includeInactive: true })
+
+    const importedInactive = {
+      ...type,
+      id: '999',
+      code: 'imported_off',
+      name: '新导入停用类型',
+      is_active: false,
+      version: 1,
+    }
+    api.listTicketTypesApi.mockResolvedValueOnce([importedInactive])
+    page.promotion.open('review')
+    expect(page.promotion.state.visible).toBe(true)
+
+    await page.locateTypeFromPromotion('imported_off')
+    expect(fetchQuery).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ['ticket', 'types', 'admin'] }))
+    expect(api.listTicketTypesApi).toHaveBeenLastCalledWith({ includeInactive: true })
+    expect(page.promotion.state.visible).toBe(false)
+    expect(page.typeDialog.visible).toBe(true)
+    expect(page.typeDialog.isCreate).toBe(false)
+    expect(page.typeForm.code).toBe('imported_off')
+    expect(page.typeForm.is_active, '绝不自动替用户勾选启用上线').toBe(false)
   })
 })

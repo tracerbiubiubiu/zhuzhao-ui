@@ -118,7 +118,10 @@ const { hasPerm } = usePermission()
 type TicketTypeManagementRow = TicketTypeFullRow & PublicationDraftMetadata
 
 // ─── 类型 Tab ───
-const typesQuery = useQuery({ queryKey: ['ticket', 'types'], queryFn: listTicketTypesApi })
+const typesQuery = useQuery({
+  queryKey: ['ticket', 'types', 'admin'],
+  queryFn: () => listTicketTypesApi({ includeInactive: true }),
+})
 // 类型 Tab 客户端筛选（筛选规范：数据一次拉全量→前端过滤；关键字匹配名称/编码）
 const typeFilter = ref('')
 const typeStatusFilter = ref<'' | 'on' | 'off'>('')
@@ -196,8 +199,8 @@ async function locateTypeFromPromotion(code: string) {
   if (!hasPerm(configPromotionManagePermission)) return
   try {
     const freshTypes = await queryClient.fetchQuery({
-      queryKey: ['ticket', 'types'],
-      queryFn: listTicketTypesApi,
+      queryKey: ['ticket', 'types', 'admin'],
+      queryFn: () => listTicketTypesApi({ includeInactive: true }),
       staleTime: 0,
     })
     const freshRow = (freshTypes as TicketTypeFullRow[]).find(item => item.code === code)
@@ -701,7 +704,7 @@ async function openFields(row: TicketTypeFullRow) {
   fieldsBaseline.value = ''
   try {
     // 先读当前父版本，再取字段。两次读取间发生的写入仍由服务端 CAS 拒绝。
-    const types = (await listTicketTypesApi()) as TicketTypeFullRow[]
+    const types = (await listTicketTypesApi({ includeInactive: true })) as TicketTypeFullRow[]
     if (session !== fieldsSession || !fieldsDialog.visible) return
     const current = types.find((type) => type.id === row.id && type.code === row.code)
     if (!current || !Number.isSafeInteger(current.version) || current.version < 1) throw new Error('类型版本不可用')
