@@ -225,8 +225,8 @@ function formatJsonInline(value: unknown): string {
     :before-close="handleBeforeClose"
     data-testid="promo-dialog"
   >
-    <div class="max-h-[72vh] overflow-y-auto pr-1">
-      <el-tabs :model-value="state.activeStep" data-testid="promo-tabs" @tab-change="onTabChange">
+    <div>
+      <el-tabs :model-value="state.activeStep" class="promo-tabs flex flex-col h-[70vh]" data-testid="promo-tabs" @tab-change="onTabChange">
         <el-tab-pane label="1. 导出配置" name="export" :disabled="state.uncertain">
           <p class="mb-2 text-xs text-gray-500">
             仅可导出已发布正式定义的自定义工单类型及其关联模板；内置受保护类型（incident / request / risk_remediation）不可导出；合计上限 {{ TICKET_PROMOTION_MAX_ENTITIES }} 个实体。
@@ -419,7 +419,7 @@ function formatJsonInline(value: unknown): string {
             </el-button>
           </el-alert>
 
-          <el-form label-width="140px" class="max-w-[640px] mb-3">
+          <el-form label-position="top" class="max-w-[640px] mb-3">
             <el-form-item label="操作号 (Idempotency-Key)">
               <div class="flex w-full gap-2">
                 <el-input
@@ -449,7 +449,7 @@ function formatJsonInline(value: unknown): string {
 
           <el-alert v-if="state.applyError" :title="state.applyError" type="error" show-icon :closable="false" class="mb-3" data-testid="promo-apply-error" />
 
-          <div class="mb-3">
+          <div class="mt-3 mb-3">
             <el-button
               v-permission="configPromotionImportPermission"
               type="danger"
@@ -551,3 +551,17 @@ function formatJsonInline(value: unknown): string {
     </div>
   </el-dialog>
 </template>
+
+<style scoped>
+.promo-tabs :deep(.el-tabs__header) {
+  flex: none;
+  margin-bottom: 12px;
+}
+
+.promo-tabs :deep(.el-tabs__content) {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+</style>
