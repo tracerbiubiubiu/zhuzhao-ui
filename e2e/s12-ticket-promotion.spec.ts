@@ -51,18 +51,18 @@ test.describe('S12 工单配置导入/导出', () => {
 
   test('2. 权限隔离：无 ticket:type:import 时 DOM 不渲染确认导入按钮，有 manage 可导出/预览/回读', async ({ page }) => {
     const state = loadState()
-    await uiLogin(page, state.admin.employeeNo, state.admin.password)
-    await page.waitForURL(/#\/home/, { timeout: 30_000 })
-
-    // 模拟当前会话仅保留 ticket:type:manage（剥离 ticket:type:import）
-    await page.route('**/api/v1/auth/me', async (route) => {
+    // 拦截 /api/v1/user/permissions 剥离真实前缀码 button:ticket:type:import（保留 manage）
+    await page.route('**/api/v1/user/permissions', async (route) => {
       const response = await route.fetch()
       const json = await response.json()
       if (Array.isArray(json?.data?.permissions)) {
-        json.data.permissions = json.data.permissions.filter((p: string) => p !== 'ticket:type:import')
+        json.data.permissions = json.data.permissions.filter((p: string) => p !== 'button:ticket:type:import')
       }
       await route.fulfill({ response, json })
     })
+
+    await uiLogin(page, state.admin.employeeNo, state.admin.password)
+    await page.waitForURL(/#\/home/, { timeout: 30_000 })
 
     await page.goto('/#/tickets/types')
     await page.reload()
@@ -74,17 +74,8 @@ test.describe('S12 工单配置导入/导出', () => {
 
   test('3. Step 4 降级：无 ticket:type:manage 时仅只读核对不渲染编辑上线按钮', async ({ page }) => {
     const state = loadState()
-    await uiLogin(page, state.admin.employeeNo, state.admin.password)
+    await uiLogin(page, state.viewer.employeeNo, state.viewer.password)
     await page.waitForURL(/#\/home/, { timeout: 30_000 })
-
-    await page.route('**/api/v1/auth/me', async (route) => {
-      const response = await route.fetch()
-      const json = await response.json()
-      if (Array.isArray(json?.data?.permissions)) {
-        json.data.permissions = json.data.permissions.filter((p: string) => p !== 'ticket:type:manage')
-      }
-      await route.fulfill({ response, json })
-    })
 
     await page.route('**/api/v1/ticket-types/config-promotion/plan', async (route) => {
       await route.fulfill({
