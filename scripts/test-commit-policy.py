@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,13 +21,15 @@ BODY = "改动摘要：修复边界\n\n影响面：提交检查\n\n验证证据�
 ZERO = "0" * 40
 
 
-class PolicyTests(unittest.TestCase):
+class GitFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="commit-policy-test-")
         self.addCleanup(self.temp.cleanup)
         self.repo = Path(self.temp.name)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        self.env.update(GIT_AUTHOR_NAME="Policy fixture",
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_"))}
+        self.env.update(GIT_AUTHOR_DATE="2026-01-01T00:00:00Z",
+                        GIT_COMMITTER_DATE="2026-01-01T00:00:00Z",
+                        GIT_AUTHOR_NAME="Policy fixture",
                         GIT_AUTHOR_EMAIL="fixture@example.invalid",
                         GIT_COMMITTER_NAME="Policy fixture",
                         GIT_COMMITTER_EMAIL="fixture@example.invalid",
@@ -51,6 +54,8 @@ class PolicyTests(unittest.TestCase):
         self.git("commit", "-q", "-F", str(message), "--", path)
         return self.git("rev-parse", "HEAD")
 
+
+class PolicyTests(GitFixture):
     def run_policy(self, *args, input_text=None, env=None):
         return subprocess.run(
             [sys.executable, str(POLICY), *args], cwd=self.repo,
@@ -401,6 +406,163 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(index.read_bytes(), before_index)
         self.assertEqual((self.repo / ".git/index").read_bytes(), main_index)
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "other.txt")
+
+
+class FirstPushTests(GitFixture):
+    repo_name = "tracerbiubiubiu/zhuzhao-ui"
+    url = "https://github.com/" + repo_name + ".git"
+    topic = "refs/heads/feature/window"
+    main = "refs/heads/main"
+    entries = ("pending", "pre-push", "ci")
+
+    def setUp(self):
+        super().setUp()
+        self.env["GIT_ALLOW_PROTOCOL"] = "file"
+        self.published = self.commit("old published title")
+        bare = self.repo / "authority.git"
+        self.git("clone", "-q", "--bare", ".", str(bare))
+        self.git("switch", "-qc", "feature/window")
+        self.git("remote", "add", "origin", self.url)
+        self.git("update-ref", "refs/remotes/origin/main", self.baseline)
+        self.first = self.commit()
+        self.tip = self.commit("docs: 窗口回归")
+        self.git("update-ref", self.main, self.tip)
+
+        scripts = self.repo / "scripts"
+        scripts.mkdir()
+        shutil.copy2(POLICY, scripts)
+        (scripts / "commit-policy-baseline").write_text(self.baseline + "\n")
+        self.hook = self.repo / ".githooks" / "pre-push"
+        self.hook.parent.mkdir()
+        shutil.copy2(PRE_PUSH_HOOK, self.hook)
+        package = json.loads((POLICY.parent.parent / "package.json").read_text())
+        self.pending = package["scripts"]["commit-lint"]
+        # Route only the official ref advertisement to a local bare repository.
+        # Git itself resolves URLs, walks history and reads every commit message.
+        binary = self.repo / "bin"
+        binary.mkdir()
+        adapter = binary / "git"
+        adapter.write_text("""#!/bin/sh
+if [ "$1" = ls-remote ] && [ "$2" = --refs ] && [ "$3" = -- ] && [ "$4" = origin ]; then
+    shift 4
+    exec "$FIXTURE_GIT" ls-remote --refs "$FIXTURE_BARE" "$@"
+fi
+if [ "$1" = fetch ] && [ "$2" = --no-tags ] && [ "$3" = origin ]; then
+    shift 3
+    exec "$FIXTURE_GIT" fetch --no-tags "$FIXTURE_BARE" "$@"
+fi
+exec "$FIXTURE_GIT" "$@"
+""")
+        adapter.chmod(0o755)
+        self.env.update(FIXTURE_BARE=str(bare), FIXTURE_GIT=shutil.which("git"),
+                        PATH=str(binary) + os.pathsep + self.env["PATH"])
+
+    def check_entry(self, mode, code, commits, *, before=ZERO, after=None, ref=None,
+                    url=None, extra="", context=None, payload=None, query=False, fetch_oid=None):
+        after = self.tip if after is None else after
+        ref = ref or self.topic
+        env = dict(self.env)
+        data = None
+        if mode == "pending":
+            command = ["sh", "-c", self.pending]
+        elif mode == "pre-push":
+            command = [str(self.hook), "origin", url or self.url]
+            source = "(delete)" if after == ZERO else self.topic
+            data = f"{source} {after} {ref} {before}\n" + extra
+        else:
+            event = dict(repository=dict(full_name=self.repo_name, id=123), ref=ref,
+                         before=before, after=after, created=before == ZERO,
+                         deleted=after == ZERO, forced=False)
+            event.update(payload or {})
+            path = self.repo / "event.json"
+            path.write_text(json.dumps(event))
+            env.update(GITHUB_EVENT_PATH=str(path), GITHUB_EVENT_NAME="push",
+                       GITHUB_ACTIONS="true", GITHUB_REPOSITORY=self.repo_name,
+                       GITHUB_REPOSITORY_ID="123", GITHUB_REF=ref, GITHUB_SHA=after,
+                       GITHUB_SERVER_URL="https://github.com")
+            env.update(context or {})
+            command = [sys.executable, "scripts/commit-policy.py", "ci", "--fetch-missing"]
+        trace = self.repo / "trace"
+        trace.write_text("")
+        env["GIT_TRACE"] = str(trace)
+        result = subprocess.run(command, cwd=self.repo, env=env, input=data,
+                                capture_output=True, text=True)
+        log = trace.read_text()
+        checked = set(re.findall(r"--format=%B'? ([0-9a-f]{40})\b", log))
+        if os.environ.get("COMMIT_WINDOW_EVIDENCE"):
+            print(f"{mode} rc={result.returncode} checked={sorted(checked)}", flush=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.assertEqual(checked, commits)
+        self.assertEqual(log.count("built-in: git ls-remote --refs "), int(query))
+        fetches = [line.split("built-in: git fetch ")[1] for line in log.splitlines()
+                   if "built-in: git fetch " in line]
+        self.assertEqual(fetches, ["--no-tags " + self.env["FIXTURE_BARE"] + " " + fetch_oid]
+                         if fetch_oid else [])
+
+    def test_first_push_checks_every_unpublished_commit(self):
+        for mode in self.entries:
+            with self.subTest(mode=mode):
+                self.check_entry(mode, 0, {self.first, self.tip}, query=True)
+
+    def test_first_push_rejects_invalid_merged_ancestor(self):
+        self.git("switch", "-qc", "side", self.baseline)
+        bad = self.commit("new invalid title")
+        self.git("switch", "-q", "feature/window")
+        self.git("merge", "--no-ff", "side", "-m", "chore: 合并旁支\n\n正文")
+        merge = self.git("rev-parse", "HEAD")
+        for mode in self.entries:
+            with self.subTest(mode=mode):
+                self.check_entry(mode, 1, {bad, self.first, self.tip, merge},
+                                 after=merge, query=True)
+
+    def test_missing_published_main_blocks_first_push(self):
+        self.git("--git-dir=" + self.env["FIXTURE_BARE"], "update-ref", "-d", self.main)
+        for mode in self.entries:
+            with self.subTest(mode=mode):
+                self.check_entry(mode, 2, set(), query=True)
+
+    def test_only_ci_can_fetch_the_exact_missing_main(self):
+        bare = "--git-dir=" + self.env["FIXTURE_BARE"]
+        tree = self.git(bare, "rev-parse", self.main + "^{tree}")
+        new_main = self.git(bare, "commit-tree", tree, "-p", self.published, "-m", "remote main")
+        self.git(bare, "update-ref", self.main, new_main)
+        for mode in ("pending", "pre-push"):
+            self.check_entry(mode, 2, set(), query=True)
+        self.check_entry("ci", 0, {self.first, self.tip}, query=True, fetch_oid=new_main)
+
+    def test_existing_and_special_refs_keep_their_windows(self):
+        self.git("update-ref", "refs/remotes/origin/feature/window", self.first)
+        self.check_entry("pending", 0, {self.tip})
+        self.git("tag", "-am", "fixture", "v-test", self.tip)
+        tag = self.git("rev-parse", "refs/tags/v-test")
+        all_new = {self.published, self.first, self.tip}
+        for mode in ("pre-push", "ci"):
+            self.check_entry(mode, 0, {self.tip}, before=self.first)
+            self.check_entry(mode, 0, set(), before=self.tip, after=ZERO)
+            self.check_entry(mode, 1, all_new, ref=self.main)
+            self.check_entry(mode, 1, all_new, ref="refs/tags/v-test", after=tag)
+
+    def test_untracked_existing_branch_uses_original_baseline(self):
+        self.git("--git-dir=" + self.env["FIXTURE_BARE"], "update-ref", self.topic,
+                 self.published)
+        self.check_entry("pending", 1, {self.published, self.first, self.tip}, query=True)
+
+    def test_repository_authority_and_mixed_main_push(self):
+        all_new = {self.published, self.first, self.tip}
+        other = "https://github.com/tracerbiubiubiu/zhuzhao.git"
+        self.check_entry("pre-push", 1, all_new, url=other)
+        self.check_entry("ci", 2, set(), context={"GITHUB_REPOSITORY_ID": "456"})
+        self.check_entry("ci", 2, set(), payload={"forced": True})
+        self.git("remote", "set-url", "--add", "--push", "origin", self.url)
+        self.git("remote", "set-url", "--add", "--push", "origin", other)
+        self.check_entry("pending", 1, all_new)
+        self.check_entry("pre-push", 1, all_new)
+        self.git("config", "--unset-all", "remote.origin.pushurl")
+        bad_main = self.commit("new invalid main title")
+        self.check_entry("pre-push", 1, {self.first, self.tip, bad_main}, query=True,
+                         extra=f"{self.main} {bad_main} {self.main} {self.published}\n")
+        self.check_entry("pre-push", 2, set(), query=True,
+                         extra=f"{self.main} {bad_main} {self.main} {self.first}\n")
 
 
 if __name__ == "__main__":

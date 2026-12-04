@@ -19,18 +19,22 @@ pnpm hooks                # 仅当前 worktree 安装 pre-commit/commit-msg/pre-
 pnpm test:commit-lint      # 隔离临时 Git 夹具中的消息规则反例
 # 需要核对待推送窗口时，先刷新远端引用；网络失败不能写成已同步：
 git fetch origin
-pnpm commit-lint           # 真实 upstream 待推窗口，不猜 HEAD~N
+pnpm commit-lint           # 核对当前分支的待推提交
 ```
 
 钩子依赖 Python 3 + Git，不新增 npm 依赖；安装保留 common hooksPath，避免改变其他工作树。`pre-commit` 显示其他在途文件，`commit-msg` 校验消息及跨主题重题，`pre-push` 再按实际推送 refs 检查；CI 的 `commit-policy` job 用事件 before/after 或 PR base/head，缺对象失败，不拿 checkout HEAD 替代事件窗口。
 
-历史豁免固定接入点以 [scripts/commit-policy-baseline](../scripts/commit-policy-baseline) 为准，当前为 `152258638abaa3bd3daa656255a794c5422a0e58`，不得随 HEAD 滚动隐藏新违规。独立追溯历史用：
+历史豁免固定接入点以 [scripts/commit-policy-baseline](../scripts/commit-policy-baseline) 为准，当前为 `152258638abaa3bd3daa656255a794c5422a0e58`，不得随 HEAD 滚动隐藏新违规。普通分支首次推到官方 UI 仓时，三个入口还会核对远端已发布的 `refs/heads/main`，打印取样时间和 OID，检查两条基线之外的所有可达提交，包括合入的旁支。
+
+`pnpm commit-lint` 有当前分支的 `origin` 跟踪引用时直接离线检查。未跟踪时，只有能确定单一官方 UI 普通分支目标才查询远端。目标已存在时仍使用固定接入点。pre-push 以 Git 给出的实际目的地和旧 OID 为准，CI 则核对 push 事件、runner 上下文和 origin。已确认首推但无法核实远端 main 时检查失败。本地只读取远端引用，CI 可按完整 OID 补取对象。已有分支更新、强推、删除、标签、新建 main 和 PR 沿用各自的提交范围。
+
+可用以下命令严格检查指定的历史范围。
 
 ```bash
 python3 scripts/commit-policy.py range --strict --before <完整旧SHA> --after <完整新SHA>
 ```
 
-消息测试现有 42 个黑盒用例（2026-11-08 静态核对）；后续数量以 [scripts/test-commit-policy.py](../scripts/test-commit-policy.py) 为准，不能以有测试文件推断本次已运行通过。
+消息与首推范围的黑盒用例随 `pnpm test:commit-lint` 一起运行。
 
 ## 提交与交付顺序
 
