@@ -24,6 +24,17 @@ server {
     gzip_types text/css application/javascript application/json image/svg+xml;
     gzip_min_length 1024;
 
+    # 工单类型配置迁移包导入接口允许到 2 MiB（JSON + multipart 上限留余量），其余 API 保持 Nginx 默认 1m
+    location ^~ /api/v1/ticket-types/config-promotion/ {
+        client_max_body_size 3m;
+        proxy_pass http://${UPSTREAM_APP}:33333;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
     # 业务 API → app（保留原始 URI 与 X-Forwarded-* 链——app 侧 trusted_proxies
     # 须含本容器网段，否则 ClientIP 恒为 nginx IP、限流桶全站共享）
     location /api/ {

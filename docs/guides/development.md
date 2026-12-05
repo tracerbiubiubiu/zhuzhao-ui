@@ -76,7 +76,7 @@ pnpm typecheck
 
 [scripts/codegen.sh](../../scripts/codegen.sh) 读取主仓 `docs/swagger.json`，将 Swagger 2.0 转 OpenAPI 3.0，再生成 `src/api/__generated__/schema.d.ts`。主仓不在同级 `../zhuzhao` 时设 `ZHUZHAO_REPO`；生成物不手改，契约批同批生成并随仓提交。
 
-类型目前**部分接线**：2026-11-06 按调用 request 的 API 文件口径，入参 user/role/profile/selfService/ticket 五文件，出参 storage 一文件，合计 6/16；ticket 仅 Create/Assign 两路。只有接线面有编译期漂移拦截，不能宣称覆盖全量接口。新 API 的出入参绑定 generated，存量随域补齐；动态对象和 nullable 特例见[测试指南的窄接线说明](testing.md#工单请求契约窄接线2026-11-06-审计修复)。
+类型目前**部分接线**：当前共 9 个 API 文件实际 import `__generated__/schema`（`system/user`、`system/role`、`user/index`、`org/selfService`、`ticket/index`、`storage/index`、`message/index`、`risk/contracts`、`risk/dispatch`；ticket 仍仅 Create/Assign 两路）。只有接线面有编译期漂移拦截，不能宣称覆盖全量接口。新 API 的出入参绑定 generated，存量随域补齐；动态对象和 nullable 特例见[测试指南的窄接线说明](testing.md#工单请求契约窄接线2026-11-06-审计修复)。
 
 单测的 viewNames 从主仓迁移种子派生，通知事件选项也跨仓对词表；CI 会同名分支优先、无同名才回 main checkout 主仓。因此本地/CI需要正确的 `ZHUZHAO_REPO`，不能假定只 checkout UI 就拥有全部契约证据。
 
