@@ -19,7 +19,7 @@
 
 页面和操作按账号权限开放，后端仍负责最终授权。当前界面以中文为主；英文 README 不代表英文界面已启用。
 
-Phase 5 已验收并合入 main。后续的新首页、全站视觉重设计、风险生命周期、AI/Agent、MCP 和企业统一认证适配仍在规划中，详见[重设计合同](docs/design/frontend-redesign.md)与[主仓文档](https://github.com/tracerbiubiubiu/zhuzhao/tree/main/docs)。设计稿和审阅原型不代表这些功能已交付。
+Phase 6 已验收并合入 main（含工单类型配置导出/导入与发布上下线管理）。后续的全站视觉重设计、风险生命周期扩展、AI/Agent、MCP 和企业统一认证适配列入 Phase 7 规划，详见[重设计合同](docs/design/frontend-redesign.md)与[主仓文档](https://github.com/tracerbiubiubiu/zhuzhao/tree/main/docs)。设计稿和审阅原型不代表这些功能已交付。
 
 ## 本地运行
 

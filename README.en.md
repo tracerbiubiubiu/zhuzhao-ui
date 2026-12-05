@@ -19,7 +19,7 @@ This repository contains the Vue console for [zhuzhao](https://github.com/tracer
 
 Pages and actions depend on the signed-in user's permissions; the backend makes the final authorization decision. The application UI is currently in Chinese. This English README does not enable an English UI.
 
-Phase 5 has been accepted and merged into main. The new home workspace, full visual redesign, risk lifecycle features, AI/agents, MCP, and enterprise identity integration are planned work. See the [redesign contract](docs/design/frontend-redesign.md) and [main project documentation](https://github.com/tracerbiubiubiu/zhuzhao/tree/main/docs). Design documents and review prototypes are not shipped features.
+Phase 6 has been accepted and merged into main (including ticket type config export/import promotion and publication lifecycle management). The full visual redesign, extended risk lifecycle features, AI/agents, MCP, and enterprise identity integration are planned for Phase 7. See the [redesign contract](docs/design/frontend-redesign.md) and [main project documentation](https://github.com/tracerbiubiubiu/zhuzhao/tree/main/docs). Design documents and review prototypes are not shipped features.
 
 ## Run locally
 
